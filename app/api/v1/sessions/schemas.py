@@ -136,6 +136,10 @@ class JoinCallResponse(BaseModel):
     call_token: str
     channel_id: str
     expires_at: str
+    # LiveKit server URL (wss://...) the client connects to with call_token.
+    server_url: str | None = None
+    # Booked length; the client ends the call when it is reached.
+    max_duration_seconds: int | None = None
     ice_servers: list[dict[str, Any]] | None = None
 
 

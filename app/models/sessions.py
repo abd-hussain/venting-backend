@@ -145,6 +145,26 @@ class Session(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
 
+class SessionCallEvent(Base, UUIDPrimaryKeyMixin):
+    """LiveKit webhook events for a session's room; source of truth for talk time."""
+
+    __tablename__ = "session_call_events"
+
+    session_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # LiveKit event id — unique so redelivered webhooks are ignored.
+    provider_event_id = Column(String(128), nullable=False, unique=True)
+    event = Column(String(64), nullable=False)
+    identity = Column(String(128), nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (Index("ix_session_call_events_session_occurred", "session_id", "occurred_at"),)
+
+
 class SessionPayment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "session_payments"
 
