@@ -147,10 +147,10 @@ erDiagram
 | `profile_status` | `incomplete`, `under_review`, `approved`, `rejected` |
 | `setup_step_status` | `done`, `in_progress`, `locked` |
 | `day_of_week` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` |
-| `session_time_mode` | `nearest`, `scheduled` |
+| `session_time_mode` | `nearest` (legacy reads), `scheduled` |
 | `call_mode` | `voice`, `video` |
-| `session_request_status` | `pending`, `accepted`, `declined`, `expired`, `cancelled` |
-| `session_status` | `upcoming`, `live`, `completed`, `cancelled`, `missed` |
+| `session_request_status` | `requested`, `accepted`, `declined`, `expired`, `cancelled` (request decision only) |
+| `session_status` | `requested`, `accepted`, `live`, `completed`, `declined`, `expired`, `cancelled`, `no_show` |
 | `payment_status` | `pending`, `paid`, `refunded`, `failed` |
 | `report_reason` | `inappropriate_behavior`, `harassment`, `hate_speech`, `safety_concern`, `not_listening`, `technical_issue`, `other` |
 | `reported_role` | `ventor`, `listener` |
@@ -490,6 +490,7 @@ Written from ventor registration step `languages` (`PATCH /v1/ventors/register/s
 |--------|------|-------|
 | `listener_id` | UUID | **PK, FK** |
 | `session_length_minutes` | INT | |
+| `session_minutes` | JSONB | Offered blocks (15/30/45), [] for all, NULL uses session_length_minutes |
 | `break_length_minutes` | INT | |
 | `time_zone_id` | VARCHAR(64) | |
 | `updated_at` | TIMESTAMPTZ | |
@@ -601,7 +602,8 @@ Written from ventor registration step `languages` (`PATCH /v1/ventors/register/s
 
 ### 25. `session_requests`
 
-Created when ventor books / requests a listener (before accept for non-auto flows).
+Created alongside the requested session. The request holds the quote and listener decision.
+Only `sessions.status` governs transitions. An accepted decision remains accepted through the call.
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -622,7 +624,7 @@ Created when ventor books / requests a listener (before accept for non-auto flow
 | `reward_offer_id` | UUID | ? **FK → reward_offers** |
 | `quoted_amount` | NUMERIC(12,2) | |
 | `expires_at` | TIMESTAMPTZ | ? |
-| `session_id` | UUID | ? set when accepted **FK → sessions** |
+| `session_id` | UUID | ? set on booking **FK → sessions** |
 | `created_at` | TIMESTAMPTZ | |
 | `updated_at` | TIMESTAMPTZ | |
 
@@ -632,7 +634,12 @@ Created when ventor books / requests a listener (before accept for non-auto flow
 
 ### 26. `sessions`
 
-Canonical booked / live / history session.
+Canonical booking from request through history. Migration 035 maps upcoming to accepted,
+missed to no_show and pending requests to requested. Future standalone scheduled voice
+requests for pilot lengths get a linked session. Other standalone pending requests expire.
+Existing booked lengths and schedules are retained. New reservations lock the ventor
+profile then the listener profile and account before checking both indexed calendars
+under PostgreSQL READ COMMITTED. Decisions and cancellations lock the session row.
 
 | Column | Type | Notes |
 |--------|------|-------|

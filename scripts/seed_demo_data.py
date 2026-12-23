@@ -19,6 +19,7 @@ from decimal import Decimal
 import bcrypt
 from sqlalchemy.orm import Session
 
+from app.api.v1.sessions.booking import available_starts
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models.auth import AuthIdentity, PasswordResetToken, RefreshToken, User
@@ -790,7 +791,7 @@ def seed_demo_activity(db: Session, ids: dict[str, uuid.UUID]) -> None:
                 id=DEMO_UPCOMING_SESSION_ID,
                 ventor_id=ventor_id,
                 listener_id=listener_id,
-                status=SessionStatus.upcoming,
+                status=SessionStatus.accepted,
                 duration_minutes=30,
                 time_mode=SessionTimeMode.scheduled,
                 scheduled_at=upcoming_at,
@@ -829,49 +830,36 @@ def seed_demo_activity(db: Session, ids: dict[str, uuid.UUID]) -> None:
             upcoming_session.request_id = DEMO_UPCOMING_REQUEST_ID
             db.flush()
 
-    pending_at = now + timedelta(days=1, hours=2)
-    if db.get(SessionRequest, DEMO_PENDING_REQUEST_ID) is None:
-        db.add(
-            SessionRequest(
-                id=DEMO_PENDING_REQUEST_ID,
-                ventor_id=ventor_id,
-                listener_id=listener_id,
-                status=SessionRequestStatus.pending,
-                message="Could we talk about relationship boundaries?",
-                chosen_reason="Relationships",
-                tags=["relationships"],
-                duration_minutes=45,
-                time_mode=SessionTimeMode.scheduled,
-                scheduled_at=pending_at,
-                call_mode=CallMode.video,
-                speech_language="en",
-                voice_change_enabled=True,
-                quoted_amount=Decimal("12.75"),
-                expires_at=pending_at - timedelta(hours=1),
+    for request_id, target, minutes, message in (
+        (DEMO_PENDING_REQUEST_ID, listener_id, 30, "Could we talk about relationship boundaries?"),
+        (DEMO_PENDING_REQUEST_L2_ID, listener2_id, 45, "Looking for career guidance before a big interview."),
+    ):
+        if db.get(SessionRequest, request_id) is not None:
+            continue
+        profile = db.get(ListenerProfile, target)
+        for offset in range(1, 8):
+            starts = available_starts(
+                db, profile, ventor_id, now.date() + timedelta(days=offset), minutes, now,
             )
+            if starts:
+                break
+        if not starts:
+            continue
+        details = dict(
+            ventor_id=ventor_id, listener_id=target, message=message,
+            duration_minutes=minutes, time_mode=SessionTimeMode.scheduled,
+            scheduled_at=starts[0], call_mode=CallMode.voice, speech_language="en",
         )
-
-    pending_l2_at = now + timedelta(days=2)
-    if db.get(SessionRequest, DEMO_PENDING_REQUEST_L2_ID) is None:
-        db.add(
-            SessionRequest(
-                id=DEMO_PENDING_REQUEST_L2_ID,
-                ventor_id=ventor_id,
-                listener_id=listener2_id,
-                status=SessionRequestStatus.pending,
-                message="Looking for career guidance before a big interview.",
-                chosen_reason="Career change",
-                tags=["career_work"],
-                duration_minutes=45,
-                time_mode=SessionTimeMode.nearest,
-                scheduled_at=pending_l2_at,
-                call_mode=CallMode.voice,
-                speech_language="en",
-                voice_change_enabled=False,
-                quoted_amount=Decimal("14.85"),
-                expires_at=pending_l2_at,
-            )
+        request = SessionRequest(
+            id=request_id, status=SessionRequestStatus.requested,
+            quoted_amount=profile.rate_per_minute * minutes, expires_at=starts[0], **details,
         )
+        db.add(request)
+        db.flush()
+        booking = VentingSession(request_id=request_id, status=SessionStatus.requested, **details)
+        db.add(booking)
+        db.flush()
+        request.session_id = booking.id
 
     if db.get(SessionPayment, DEMO_PAYMENT_ID) is None:
         db.add(
@@ -1059,7 +1047,7 @@ def seed_demo_activity(db: Session, ids: dict[str, uuid.UUID]) -> None:
         user_id=listener_id,
         title="New session request",
         type=NotificationType.session_request,
-        body="Sam requested a 45-minute video session about relationships.",
+        body="Sam requested a 30-minute voice session about relationships.",
         data={"screen": "session_requests", "request_id": str(DEMO_PENDING_REQUEST_ID)},
     )
     _ensure_notification(

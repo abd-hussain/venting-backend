@@ -60,7 +60,7 @@ class AvailabilityDay(BaseModel):
     slots: list[TimeSlot] = Field(default_factory=list)
 
 
-ALLOWED_SESSION_MINUTES = frozenset({30, 45, 60})
+ALLOWED_SESSION_MINUTES = frozenset({15, 30, 45})
 ALLOWED_BREAK_MINUTES = frozenset({0, 5, 10, 15, 30, 60})
 
 
@@ -94,11 +94,10 @@ class AvailabilityPayload(BaseModel):
     def validate_availability(self) -> Self:
         if len(self.session_minutes) > 2:
             raise ValueError("session_minutes allows at most 2 values")
-        invalid = [value for value in self.session_minutes if value not in ALLOWED_SESSION_MINUTES]
-        if invalid:
-            raise ValueError(
-                "session_minutes must be empty or contain only 30, 45, or 60"
-            )
+        # Old 60-minute preferences must remain readable. Writes are checked
+        # by _apply_availability before changing any settings.
+        if any(value not in ALLOWED_SESSION_MINUTES and value != 60 for value in self.session_minutes):
+            raise ValueError("Invalid session length")
         if self.break_length_minutes not in ALLOWED_BREAK_MINUTES:
             raise ValueError(
                 "break_length_minutes must be one of 0, 5, 10, 15, 30, or 60"

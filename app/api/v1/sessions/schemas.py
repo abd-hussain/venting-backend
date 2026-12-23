@@ -1,31 +1,41 @@
 """Sessions request/response schemas."""
 
-from enum import Enum
+from datetime import datetime, timezone
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
 
-class TimeMode(str, Enum):
-    nearest = "nearest"
-    scheduled = "scheduled"
+class BookableSlot(BaseModel):
+    scheduled_at: str
+    duration_minutes: int
 
 
-class CallModeOut(str, Enum):
-    voice = "voice"
-    video = "video"
+class BookableSlotsResponse(BaseModel):
+    slots: list[BookableSlot]
 
 
 class BookSessionRequest(BaseModel):
-    listener_id: str
-    duration_minutes: int = Field(ge=5, le=120)
-    time_mode: TimeMode
-    scheduled_at: str | None = None
-    call_mode: CallModeOut = CallModeOut.voice
-    speech_language: str
-    voice_change_enabled: bool = False
+    listener_id: UUID
+    duration_minutes: Literal[15, 30, 45]
+    time_mode: Literal["scheduled"]
+    scheduled_at: datetime
+    call_mode: Literal["voice"] = "voice"
+    speech_language: str = Field(min_length=1, max_length=16)
+    voice_change_enabled: Literal[False] = False
     promo_code: str | None = None
     reward_offer_id: str | None = None
+
+    @field_validator("scheduled_at", mode="before")
+    @classmethod
+    def parse_start(cls, value: str) -> datetime:
+        if not isinstance(value, str) or "T" not in value:
+            raise ValueError("Expected an ISO-8601 timestamp")
+        start = datetime.fromisoformat(value)
+        if start.tzinfo is None or start.year in (1, 9999):
+            raise ValueError("Expected a timestamp with UTC offset")
+        return start.astimezone(timezone.utc)
 
 
 class PaymentInfo(BaseModel):

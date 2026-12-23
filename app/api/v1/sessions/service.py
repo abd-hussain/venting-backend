@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-import logging
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from jose import jwt
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.v1.catalogs.service import assert_active_language
+from app.api.v1.sessions.booking import (
+    available_starts,
+    cancel_booking,
+    eligible_listener,
+    lock_calendars,
+    require_slot,
+)
 from app.api.v1.sessions.schemas import (
+    BookableSlot,
+    BookableSlotsResponse,
     AcceptRequestResponse,
     BookSessionRequest,
     CancelSessionRequest,
@@ -49,10 +56,8 @@ from app.core.errors import (
 from app.core.pagination import clamp_page
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.models.auth import User
-from app.models.availability import ListenerAvailabilitySlot
 from app.models.enums import (
     CallMode,
-    DayOfWeek,
     PaymentStatus,
     ReportReason,
     ReportedRole,
@@ -81,8 +86,8 @@ from app.models.sessions import (
 VOICE_CHANGE_FEE = Decimal("1.00")
 ROOM_GRACE = timedelta(seconds=30)
 _join_limiter = SlidingWindowRateLimiter(max_requests=30)
-
-logger = logging.getLogger(__name__)
+_book_limiter = SlidingWindowRateLimiter(max_requests=30)
+_slots_limiter = SlidingWindowRateLimiter(max_requests=60)
 
 
 def _utc_now() -> datetime:
@@ -101,18 +106,6 @@ def _iso(value: datetime | None) -> str | None:
     return _as_utc(value).isoformat().replace("+00:00", "Z")
 
 
-def _parse_scheduled_at(raw: str | None) -> datetime | None:
-    if raw is None or not raw.strip():
-        return None
-    try:
-        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise validation_error("scheduled_at must be ISO-8601") from exc
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
 def _payment_for(db: Session, session_id: UUID) -> SessionPayment | None:
     return (
         db.query(SessionPayment)
@@ -121,38 +114,16 @@ def _payment_for(db: Session, session_id: UUID) -> SessionPayment | None:
     )
 
 
-_WEEKDAY_TO_DAY: dict[int, DayOfWeek] = {
-    0: DayOfWeek.mon,
-    1: DayOfWeek.tue,
-    2: DayOfWeek.wed,
-    3: DayOfWeek.thu,
-    4: DayOfWeek.fri,
-    5: DayOfWeek.sat,
-    6: DayOfWeek.sun,
-}
-
-
-def _resolve_nearest_slot(db: Session, listener_id: UUID) -> datetime | None:
-    slots = (
-        db.query(ListenerAvailabilitySlot)
-        .filter(ListenerAvailabilitySlot.listener_id == listener_id)
-        .all()
-    )
-    if not slots:
-        return None
-    slots_by_day: dict[DayOfWeek, list[ListenerAvailabilitySlot]] = {}
-    for slot in slots:
-        slots_by_day.setdefault(slot.day, []).append(slot)
-
-    now = _utc_now()
-    for offset in range(8):
-        day_date = now.date() + timedelta(days=offset)
-        day_enum = _WEEKDAY_TO_DAY[day_date.weekday()]
-        for slot in sorted(slots_by_day.get(day_enum, []), key=lambda row: row.start_time):
-            candidate = datetime.combine(day_date, slot.start_time, tzinfo=timezone.utc)
-            if candidate > now:
-                return candidate
-    return None
+def bookable_slots(
+    db: Session, ventor: User, listener_id: UUID, day: date, minutes: int
+) -> BookableSlotsResponse:
+    if not _slots_limiter.allow(str(ventor.id)):
+        raise rate_limited()
+    listener = eligible_listener(db, listener_id)
+    starts = available_starts(db, listener, ventor.id, day, minutes, _utc_now())
+    return BookableSlotsResponse(slots=[
+        BookableSlot(scheduled_at=_iso(start), duration_minutes=minutes) for start in starts
+    ])
 
 
 def _ventor_avg_rating(db: Session, ventor_id: UUID) -> float | None:
@@ -235,31 +206,16 @@ def book_session(
 ) -> VentorBookedSession:
     if ventor.role != UserRole.ventor:
         raise forbidden()
-    ventor_profile = db.get(VentorProfile, ventor.id)
-    if ventor_profile is None:
-        raise forbidden()
-
-    try:
-        listener_id = UUID(payload.listener_id)
-    except ValueError as exc:
-        raise validation_error("Invalid listener_id") from exc
-
-    listener = db.get(ListenerProfile, listener_id)
-    if listener is None:
-        raise not_found("Listener")
-
+    if not _book_limiter.allow(str(ventor.id)):
+        raise rate_limited()
     assert_active_language(db, payload.speech_language)
-
-    scheduled_at = _parse_scheduled_at(payload.scheduled_at)
-    if payload.time_mode == SessionTimeMode.scheduled and scheduled_at is None:
-        raise validation_error("scheduled_at is required for scheduled sessions")
-    if payload.time_mode == SessionTimeMode.nearest:
-        scheduled_at = _resolve_nearest_slot(db, listener_id)
-        if scheduled_at is None:
-            raise validation_error(
-                "No availability found for nearest booking",
-                ar="لا يوجد موعد متاح للحجز الأقرب",
-            )
+    listener_id = payload.listener_id
+    listener = lock_calendars(db, ventor.id, listener_id)
+    scheduled_at = payload.scheduled_at
+    now = _utc_now()
+    if scheduled_at <= now:
+        raise validation_error("Choose a future start", ar="اختر موعدًا في المستقبل")
+    require_slot(db, listener, ventor.id, scheduled_at, payload.duration_minutes, now)
 
     promo = None
     if payload.promo_code:
@@ -282,7 +238,7 @@ def book_session(
         if is_offer_expired(offer):
             raise offer_expired()
 
-    amount, voice_fee, discount = _quote_price(
+    amount, _, _ = _quote_price(
         listener,
         duration_minutes=payload.duration_minutes,
         voice_change_enabled=payload.voice_change_enabled,
@@ -293,11 +249,12 @@ def book_session(
     request = SessionRequest(
         ventor_id=ventor.id,
         listener_id=listener_id,
-        status=SessionRequestStatus.accepted,
+        status=SessionRequestStatus.requested,
+        expires_at=scheduled_at,
         duration_minutes=payload.duration_minutes,
-        time_mode=SessionTimeMode(payload.time_mode.value),
-        scheduled_at=scheduled_at or _utc_now(),
-        call_mode=CallMode(payload.call_mode.value),
+        time_mode=SessionTimeMode.scheduled,
+        scheduled_at=scheduled_at,
+        call_mode=CallMode.voice,
         speech_language=payload.speech_language,
         voice_change_enabled=payload.voice_change_enabled,
         promo_code_id=promo.id if promo else None,
@@ -311,43 +268,18 @@ def book_session(
         request_id=request.id,
         ventor_id=ventor.id,
         listener_id=listener_id,
-        status=SessionStatus.upcoming,
+        status=SessionStatus.requested,
         duration_minutes=payload.duration_minutes,
-        time_mode=SessionTimeMode(payload.time_mode.value),
-        scheduled_at=scheduled_at or _utc_now(),
+        time_mode=SessionTimeMode.scheduled,
+        scheduled_at=scheduled_at,
         started_at=None,
-        call_mode=CallMode(payload.call_mode.value),
+        call_mode=CallMode.voice,
         speech_language=payload.speech_language,
         voice_change_enabled=payload.voice_change_enabled,
-        call_channel_id=f"venting-{secrets.token_hex(8)}",
     )
     db.add(session)
     db.flush()
     request.session_id = session.id
-
-    payment = SessionPayment(
-        session_id=session.id,
-        session_price=(amount - voice_fee + discount),
-        voice_change_fee=voice_fee,
-        discount_amount=discount,
-        amount_paid=amount,
-        status=PaymentStatus.paid,
-        promo_code_id=promo.id if promo else None,
-        reward_offer_id=offer.id if offer else None,
-    )
-    db.add(payment)
-    if promo is not None:
-        promo.redemption_count = (promo.redemption_count or 0) + 1
-        db.add(
-            PromoRedemption(
-                promo_code_id=promo.id,
-                ventor_id=ventor.id,
-                session_id=session.id,
-                discount_amount=discount,
-            )
-        )
-    if offer is not None and ventor_profile.active_reward_offer_id == offer.id:
-        ventor_profile.active_reward_offer_id = None
 
     db.commit()
     db.refresh(session)
@@ -364,7 +296,9 @@ def list_ventor_sessions(
 ) -> VentorSessionsResponse:
     page, page_size = clamp_page(page, page_size)
     query = db.query(VentingSession).filter(VentingSession.ventor_id == ventor.id)
-    if status:
+    if status == "upcoming":
+        query = query.filter(VentingSession.status.in_([SessionStatus.requested, SessionStatus.accepted]))
+    elif status:
         try:
             query = query.filter(VentingSession.status == SessionStatus(status))
         except ValueError as exc:
@@ -397,7 +331,7 @@ def cancel_ventor_session(
     session_id: UUID,
     payload: CancelSessionRequest | None = None,
 ) -> CancelSessionResponse:
-    session = db.get(VentingSession, session_id)
+    session = db.get(VentingSession, session_id, with_for_update=True)
     if session is None or session.ventor_id != ventor.id:
         raise not_found("Session")
 
@@ -405,23 +339,18 @@ def cancel_ventor_session(
 
     # Idempotent: already cancelled → return current refund state.
     if session.status == SessionStatus.cancelled:
-        refunded = float(payment.refunded_amount or payment.amount_paid) if payment else 0.0
+        refunded = float(payment.refunded_amount or 0) if payment else 0.0
         booked = _booked_session(db, session)
         booked.refunded_to_balance = refunded
         return CancelSessionResponse(session=booked, refunded_to_balance=refunded)
 
-    if session.status not in {SessionStatus.upcoming, SessionStatus.live}:
-        raise conflict("Session cannot be cancelled")
+    cancel_booking(db, session, _utc_now(), payload.reason if payload else None)
 
     refunded = float(payment.amount_paid) if payment else 0.0
     if payment is not None:
         payment.refunded_amount = payment.amount_paid
         payment.status = PaymentStatus.refunded
 
-    session.status = SessionStatus.cancelled
-    session.cancelled_at = _utc_now()
-    if payload and payload.reason:
-        session.cancel_reason = payload.reason
     db.commit()
     db.refresh(session)
     booked = _booked_session(db, session)
@@ -450,14 +379,15 @@ def list_listener_sessions(
     query = db.query(VentingSession).filter(VentingSession.listener_id == listener.id)
     if filter_name == "upcoming":
         query = query.filter(
-            VentingSession.status.in_([SessionStatus.upcoming, SessionStatus.live])
+            VentingSession.status.in_([SessionStatus.accepted, SessionStatus.live])
         )
     elif filter_name == "missed":
-        query = query.filter(VentingSession.status == SessionStatus.missed)
+        query = query.filter(VentingSession.status == SessionStatus.no_show)
     else:
         query = query.filter(
             VentingSession.status.in_(
-                [SessionStatus.completed, SessionStatus.cancelled, SessionStatus.missed]
+                [SessionStatus.completed, SessionStatus.cancelled, SessionStatus.no_show,
+                 SessionStatus.expired, SessionStatus.declined]
             )
         )
     total = query.with_entities(func.count(VentingSession.id)).scalar() or 0
@@ -474,10 +404,8 @@ def list_listener_sessions(
         payment = _payment_for(db, session.id)
         start, cutoff = _call_window(session)
         can_join = start <= now < cutoff and session.status in {
-            SessionStatus.upcoming, SessionStatus.live
+            SessionStatus.accepted, SessionStatus.live
         }
-        if session.status == SessionStatus.upcoming:
-            can_join = can_join and now - start <= timedelta(minutes=15)
         items.append(
             ListenerSessionItem(
                 id=str(session.id),
@@ -489,13 +417,13 @@ def list_listener_sessions(
                 chosen_reason=session.chosen_reason,
                 tags=list(session.tags) if session.tags else None,
                 speech_language=session.speech_language,
-                is_waiting=session.status == SessionStatus.upcoming,
+                is_waiting=session.status == SessionStatus.accepted,
                 can_join_now=can_join,
                 is_video_call=session.call_mode == CallMode.video,
                 ventor_rating=_ventor_avg_rating(db, session.ventor_id),
                 status_label=session.status.value,
                 session_cost=float(payment.amount_paid) if payment else None,
-                is_missed=session.status == SessionStatus.missed,
+                is_missed=session.status == SessionStatus.no_show,
                 history_outcome=session.listener_history_outcome,
             )
         )
@@ -530,7 +458,7 @@ def session_stats(db: Session, listener: User) -> SessionStatsResponse:
         db.query(func.count(VentingSession.id))
         .filter(
             VentingSession.listener_id == listener.id,
-            VentingSession.status == SessionStatus.missed,
+            VentingSession.status == SessionStatus.no_show,
         )
         .scalar()
         or 0
@@ -543,11 +471,16 @@ def session_stats(db: Session, listener: User) -> SessionStatsResponse:
 
 
 def list_session_requests(db: Session, listener: User) -> SessionRequestsResponse:
+    now = _utc_now()
     rows = (
         db.query(SessionRequest)
+        .join(VentingSession, VentingSession.request_id == SessionRequest.id)
         .filter(
             SessionRequest.listener_id == listener.id,
-            SessionRequest.status == SessionRequestStatus.pending,
+            VentingSession.listener_id == listener.id,
+            VentingSession.status == SessionStatus.requested,
+            VentingSession.scheduled_at > now,
+            (SessionRequest.expires_at.is_(None) | (SessionRequest.expires_at > now)),
         )
         .order_by(SessionRequest.created_at.desc())
         .all()
@@ -574,51 +507,60 @@ def list_session_requests(db: Session, listener: User) -> SessionRequestsRespons
     return SessionRequestsResponse(items=items)
 
 
+def _locked_request(
+    db: Session, listener: User, request_id: UUID,
+) -> tuple[VentingSession, SessionRequest]:
+    if listener.role != UserRole.listener:
+        raise forbidden()
+    result = (
+        db.query(VentingSession, SessionRequest)
+        .join(SessionRequest, SessionRequest.id == VentingSession.request_id)
+        .filter(
+            VentingSession.request_id == request_id,
+            VentingSession.listener_id == listener.id,
+            SessionRequest.listener_id == listener.id,
+            SessionRequest.session_id == VentingSession.id,
+        )
+        .with_for_update(of=VentingSession)
+        .populate_existing()
+        .one_or_none()
+    )
+    if result is None:
+        raise not_found("Session request")
+    return result[0], result[1]
+
+
+def _require_open(session: VentingSession, req: SessionRequest, now: datetime) -> None:
+    if (session.status != SessionStatus.requested or session.scheduled_at is None
+            or _as_utc(session.scheduled_at) <= now
+            or (req.expires_at and _as_utc(req.expires_at) <= now)):
+        raise conflict("Request is closed", ar="الطلب مغلق")
+
+
 def accept_session_request(
     db: Session,
     listener: User,
     request_id: UUID,
 ) -> AcceptRequestResponse:
-    if listener.role != UserRole.listener:
-        raise forbidden()
-    req = db.get(SessionRequest, request_id)
-    if req is None:
-        raise not_found("Session request")
-
-    # Idempotent: already accepted by this listener.
+    session, req = _locked_request(db, listener, request_id)
+    if session.status == SessionStatus.accepted:
+        return AcceptRequestResponse(session_id=str(session.id), status="accepted")
+    profile = lock_calendars(db, session.ventor_id, listener.id)
+    ventor = db.get(User, session.ventor_id, with_for_update=True, populate_existing=True)
+    now = _utc_now()
+    _require_open(session, req, now)
     if (
-        req.status == SessionRequestStatus.accepted
-        and req.listener_id == listener.id
-        and req.session_id is not None
+        ventor is None
+        or not ventor.is_active
+        or ventor.deleted_at is not None
+        or (ventor.suspended_until is not None and _as_utc(ventor.suspended_until) > now)
     ):
-        return AcceptRequestResponse(session_id=str(req.session_id), status="accepted")
-
-    if req.listener_id != listener.id:
-        raise forbidden()
-    if req.status != SessionRequestStatus.pending:
-        return AcceptRequestResponse(session_id=None, status="already_taken")
-
+        raise conflict("Ventor account is unavailable", ar="حساب المتحدث غير متاح")
+    require_slot(db, profile, session.ventor_id, _as_utc(session.scheduled_at),
+                 session.duration_minutes, now, exclude=session.id)
     req.status = SessionRequestStatus.accepted
-    session = VentingSession(
-        request_id=req.id,
-        ventor_id=req.ventor_id,
-        listener_id=listener.id,
-        status=SessionStatus.upcoming,
-        duration_minutes=req.duration_minutes,
-        time_mode=req.time_mode,
-        scheduled_at=req.scheduled_at or _utc_now(),
-        started_at=None,
-        call_mode=req.call_mode,
-        speech_language=req.speech_language,
-        voice_change_enabled=req.voice_change_enabled,
-        message=req.message,
-        chosen_reason=req.chosen_reason,
-        tags=req.tags,
-        call_channel_id=f"venting-{secrets.token_hex(8)}",
-    )
-    db.add(session)
-    db.flush()
-    req.session_id = session.id
+    session.status = SessionStatus.accepted
+    session.listener_history_outcome = "accepted"
     db.add(
         SessionPayment(
             session_id=session.id,
@@ -658,16 +600,12 @@ def decline_session_request(
     request_id: UUID,
     reason: str | None = None,
 ) -> OkResponse:
-    if listener.role != UserRole.listener:
-        raise forbidden()
-    req = db.get(SessionRequest, request_id)
-    if req is None or (req.listener_id and req.listener_id != listener.id):
-        raise not_found("Session request")
-    # Idempotent: already declined.
-    if req.status == SessionRequestStatus.declined:
+    session, req = _locked_request(db, listener, request_id)
+    if session.status == SessionStatus.declined:
         return OkResponse(ok=True)
-    if req.status != SessionRequestStatus.pending:
-        raise conflict("Request is not pending")
+    _require_open(session, req, _utc_now())
+    session.status = SessionStatus.declined
+    session.listener_history_outcome = "declined"
     req.status = SessionRequestStatus.declined
     if reason:
         req.message = (req.message or "") + f"\n[declined: {reason}]"
@@ -688,8 +626,9 @@ def join_session(
         raise not_found("Session")
     if user.id not in {session.ventor_id, session.listener_id}:
         raise forbidden()
-    if session.status not in {SessionStatus.upcoming, SessionStatus.live}:
+    if session.status not in {SessionStatus.accepted, SessionStatus.live}:
         raise conflict("Session is not joinable")
+    eligible_listener(db, session.listener_id)
     if not settings.livekit_configured:
         raise call_service_unavailable()
     now = _utc_now()
@@ -700,7 +639,7 @@ def join_session(
             ar="لا يمكن الانضمام خارج وقت المكالمة المحجوز.",
         )
     # started_at is set from LiveKit webhooks once both people are in the room.
-    if session.status == SessionStatus.upcoming:
+    if session.status == SessionStatus.accepted:
         session.status = SessionStatus.live
     if not session.call_channel_id:
         session.call_channel_id = f"venting-{secrets.token_hex(8)}"
@@ -766,10 +705,11 @@ def _complete_session(
     session.ended_at = ended_at
     if ended_by:
         session.ended_by = ended_by
-    listener = db.get(ListenerProfile, session.listener_id)
+    # Match calendar lock order when updating both profiles.
+    ventor = db.get(VentorProfile, session.ventor_id, with_for_update=True)
+    listener = db.get(ListenerProfile, session.listener_id, with_for_update=True)
     if listener is not None:
         listener.session_count = (listener.session_count or 0) + 1
-    ventor = db.get(VentorProfile, session.ventor_id)
     if ventor is not None:
         ventor.completed_sessions_count = (ventor.completed_sessions_count or 0) + 1
         ventor.points_balance = (ventor.points_balance or 0) + 10
@@ -789,21 +729,19 @@ def end_session(
     # Idempotent: already completed.
     if session.status == SessionStatus.completed:
         return EndSessionResponse(session_id=str(session.id), status="completed")
+    if session.status != SessionStatus.live:
+        raise conflict("Only live sessions can end", ar="يمكن إنهاء الجلسات الجارية فقط")
     now = _utc_now()
     seconds, first, has_events = _talk_time(db, session, now)
+    if session.started_at is None and first is None:
+        raise conflict(
+            "Both participants must connect before ending the session",
+            ar="يجب أن يتصل الطرفان معًا قبل إنهاء الجلسة",
+        )
     if has_events:
         session.actual_duration_seconds = seconds
         session.started_at = session.started_at or first
-    elif payload and payload.duration_seconds is not None:
-        # No webhook data (e.g. local dev without a public webhook URL).
-        # TODO(phase-3): never bill from a client-reported duration.
-        logger.warning(
-            "Session %s ended without call events; using client duration", session.id
-        )
-        session.actual_duration_seconds = min(
-            max(payload.duration_seconds, 0), (session.duration_minutes or 0) * 60
-        )
-    _complete_session(db, session, now, payload.ended_by if payload else None)
+    _complete_session(db, session, now, user.role.value)
     db.commit()
     return EndSessionResponse(session_id=str(session.id), status="completed")
 
@@ -859,7 +797,7 @@ def record_livekit_event(db: Session, payload: dict) -> None:
     if event == "room_finished":
         # Final, authoritative talk time (also corrects an earlier API end).
         session.actual_duration_seconds, _, _ = _talk_time(db, session, at)
-        if session.status == SessionStatus.live:
+        if session.status == SessionStatus.live and session.started_at is not None:
             _complete_session(db, session, at, "system")
     db.commit()
 
@@ -870,9 +808,11 @@ def rate_session(
     session_id: UUID,
     payload: RatingRequest,
 ) -> RatingResponse:
-    session = db.get(VentingSession, session_id)
+    session = db.get(VentingSession, session_id, with_for_update=True)
     if session is None or session.ventor_id != ventor.id:
         raise not_found("Session")
+    if session.status != SessionStatus.completed:
+        raise conflict("Session is not completed", ar="لم تكتمل الجلسة بعد")
     existing = (
         db.query(SessionRating).filter(SessionRating.session_id == session_id).one_or_none()
     )
@@ -895,7 +835,7 @@ def rate_session(
     )
     db.add(rating)
 
-    listener = db.get(ListenerProfile, session.listener_id)
+    listener = db.get(ListenerProfile, session.listener_id, with_for_update=True)
     if listener is not None:
         total = (listener.rating_avg or 0) * (listener.rating_count or 0) + payload.stars
         listener.rating_count = (listener.rating_count or 0) + 1
@@ -932,9 +872,11 @@ def submit_feedback(
     session_id: UUID,
     payload: FeedbackRequest,
 ) -> OkResponse:
-    session = db.get(VentingSession, session_id)
+    session = db.get(VentingSession, session_id, with_for_update=True)
     if session is None or session.listener_id != listener.id:
         raise not_found("Session")
+    if session.status != SessionStatus.completed:
+        raise conflict("Session is not completed", ar="لم تكتمل الجلسة بعد")
     existing = (
         db.query(SessionListenerFeedback)
         .filter(SessionListenerFeedback.session_id == session_id)
