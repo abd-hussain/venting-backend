@@ -13,6 +13,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    false,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.sql import func
@@ -128,7 +129,7 @@ class Session(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     chosen_reason = Column(String(120), nullable=True)
     tags = Column(ARRAY(Text), nullable=True)
     listener_history_outcome = Column(String(16), nullable=True)
-    missed_by_listener = Column(Boolean, nullable=False, server_default="false")
+    missed_by_listener = Column(Boolean, nullable=False, server_default=false())
     missed_by_ventor = Column(Boolean, nullable=True)
     call_channel_id = Column(String(128), nullable=True)
     room_close_at = Column(DateTime(timezone=True), nullable=True)

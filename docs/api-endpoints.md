@@ -1245,6 +1245,8 @@ At the end of the join window (#51), a booking with no shared time becomes
 a token does not count. If both joined separately, neither is marked absent.
 Late events from the window can correct attendance and restore a confirmed call.
 Absence flags are internal. This processing does not charge or refund anyone.
+Only a `no_show` with `missed_by_ventor = true` and `missed_by_listener = false`
+qualifies for a Venter no-show charge.
 Concurrent submissions for overlapping slots produce one booking. After a lost response
 check #43 before retrying. A conflicting retry returns 409.
 
@@ -1289,8 +1291,13 @@ check #43 before retrying. A conflicting retry returns 409.
 |--|--|
 | **Auth** | Bearer (listener) |
 | **Screen** | Listener sessions tab |
-| **Query** | `filter` = `upcoming` (accepted/live) \| `missed` (no_show) \| `history` (terminal states). `status_label` contains the session state. |
+| **Query** | `filter` = `upcoming` (accepted/live) \| `missed` (Listener misses) \| `history` (all terminal states). `status_label` contains the session state. |
 | **Response** | `{ items: [{ id, scheduled_at, duration_minutes, ventor_name, ventor_avatar_url, message, chosen_reason, tags, speech_language, is_waiting, can_join_now, is_video_call, ventor_rating, status_label?, session_cost?, is_missed, history_outcome?: "accepted" \| "declined" }] }` |
+
+The `missed` filter and `is_missed` use the same rule. The session must be
+`no_show` and either `missed_by_listener` is true or `missed_by_ventor` is NULL
+(legacy attendance unknown). When only the Venter was absent or the two joined
+at separate times, history still shows `no_show` with `is_missed: false`.
 
 ---
 
@@ -1301,6 +1308,8 @@ check #43 before retrying. A conflicting retry returns 409.
 | **Auth** | Bearer (listener) |
 | **Screen** | Sessions stats card |
 | **Response** | `{ accepted_count, declined_count, missed_count }` |
+
+`missed_count` is the total across all pages of the `missed` filter in #46.
 
 ---
 

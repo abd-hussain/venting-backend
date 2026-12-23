@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.v1.catalogs.service import assert_active_language
@@ -89,6 +89,12 @@ ROOM_GRACE = timedelta(seconds=30)
 _join_limiter = SlidingWindowRateLimiter(max_requests=30)
 _book_limiter = SlidingWindowRateLimiter(max_requests=30)
 _slots_limiter = SlidingWindowRateLimiter(max_requests=60)
+
+# No-shows predating migration 036 retain their original Listener classification.
+_LISTENER_MISSED = and_(
+    VentingSession.status == SessionStatus.no_show,
+    or_(VentingSession.missed_by_listener.is_(True), VentingSession.missed_by_ventor.is_(None)),
+)
 
 
 def _utc_now() -> datetime:
@@ -383,7 +389,7 @@ def list_listener_sessions(
             VentingSession.status.in_([SessionStatus.accepted, SessionStatus.live])
         )
     elif filter_name == "missed":
-        query = query.filter(VentingSession.status == SessionStatus.no_show)
+        query = query.filter(_LISTENER_MISSED)
     else:
         query = query.filter(
             VentingSession.status.in_(
@@ -393,14 +399,15 @@ def list_listener_sessions(
         )
     total = query.with_entities(func.count(VentingSession.id)).scalar() or 0
     rows = (
-        query.order_by(VentingSession.scheduled_at.desc().nullslast())
+        query.add_columns(_LISTENER_MISSED.label("is_missed"))
+        .order_by(VentingSession.scheduled_at.desc().nullslast())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
     items: list[ListenerSessionItem] = []
     now = _utc_now()
-    for session in rows:
+    for session, is_missed in rows:
         ventor = db.get(VentorProfile, session.ventor_id)
         payment = _payment_for(db, session.id)
         start, cutoff = _call_window(session)
@@ -424,7 +431,7 @@ def list_listener_sessions(
                 ventor_rating=_ventor_avg_rating(db, session.ventor_id),
                 status_label=session.status.value,
                 session_cost=float(payment.amount_paid) if payment else None,
-                is_missed=session.status == SessionStatus.no_show,
+                is_missed=is_missed,
                 history_outcome=session.listener_history_outcome,
             )
         )
@@ -459,7 +466,7 @@ def session_stats(db: Session, listener: User) -> SessionStatsResponse:
         db.query(func.count(VentingSession.id))
         .filter(
             VentingSession.listener_id == listener.id,
-            VentingSession.status == SessionStatus.no_show,
+            _LISTENER_MISSED,
         )
         .scalar()
         or 0

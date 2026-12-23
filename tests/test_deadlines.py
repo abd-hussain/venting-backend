@@ -63,6 +63,7 @@ def test_no_show_at_join_cutoff(client, db, users, monkeypatch, visitor, absent)
     sid, request = _request(client, users)
     assert client.post(request + "/accept", headers=listener).status_code == 200
     row = db.query(Session).one()
+    assert row.missed_by_listener is False and row.missed_by_ventor is None
     monkeypatch.setattr(service, "_utc_now", lambda: CALL)
     path = f"{BOOK}/{sid}"
     if visitor:
@@ -93,12 +94,37 @@ def test_no_show_at_join_cutoff(client, db, users, monkeypatch, visitor, absent)
         assert db.get(VentorProfile, row.ventor_id).points_balance == 0
         assert db.get(ListenerProfile, row.listener_id).session_count == 0
         assert client.get(f"{VENTOR}/{sid}", headers=ventor).json()["data"]["status"] == "no_show"
-        missed = client.get("/v1/listeners/me/sessions?filter=missed", headers=listener)
-        item, = missed.json()["data"]["items"]
-        assert item["is_missed"] and not item["can_join_now"]
+        listener_absent = absent[1]
+        sessions = "/v1/listeners/me/sessions"
+        history = client.get(sessions + "?filter=history", headers=listener).json()["data"]
+        item, = history["items"]
+        assert item["id"] == sid and item["status_label"] == "no_show"
+        assert item["is_missed"] is listener_absent and not item["can_join_now"]
+        missed = client.get(sessions + "?filter=missed", headers=listener).json()["data"]
+        assert missed["items"] == ([item] if listener_absent else [])
+        stats = client.get("/v1/listeners/me/session-stats", headers=listener).json()["data"]
+        assert stats["missed_count"] == missed["total"] == int(listener_absent)
         assert client.post(path + "/join", headers=ventor).status_code == 409
         assert client.post(path + "/end", headers=listener).status_code == 409
         assert client.post(path + "/rating", headers=ventor, json={"stars": 5}).status_code == 409
+
+
+@pytest.mark.parametrize("status,expected", [
+    (SessionStatus.no_show, True), (SessionStatus.expired, False),
+])
+def test_unassessed_listener_history(client, users, db, status, expected):
+    _, _, listener = users
+    _request(client, users)
+    row = db.query(Session).one()
+    row.status = status
+    row.missed_by_listener = False
+    row.missed_by_ventor = None
+    db.commit()
+
+    history = service.list_listener_sessions(db, listener, filter_name="history")
+    assert history.items[0].is_missed is expected
+    missed = service.list_listener_sessions(db, listener, filter_name="missed")
+    assert missed.total == service.session_stats(db, listener).missed_count == int(expected)
 
 
 def test_late_signed_events_correct_absence_once(client, db, booking, settings, monkeypatch):
