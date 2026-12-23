@@ -446,3 +446,16 @@ def reset_password_rate_limited() -> MainAPIException:
         },
         http_status=status.HTTP_429_TOO_MANY_REQUESTS,
     )
+
+
+def call_service_unavailable() -> MainAPIException:
+    return MainAPIException(
+        type="call",
+        code=1401,
+        message="Voice call service is not configured",
+        localized_message={
+            "en": "Calls are temporarily unavailable. Please try again later.",
+            "ar": "المكالمات غير متاحة مؤقتاً. يرجى المحاولة لاحقاً.",
+        },
+        http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )

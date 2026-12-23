@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -36,7 +37,14 @@ from app.api.v1.sessions.schemas import (
     VentorSessionsResponse,
 )
 from app.core.config import Settings
-from app.core.errors import conflict, forbidden, not_found, offer_expired, validation_error
+from app.core.errors import (
+    call_service_unavailable,
+    conflict,
+    forbidden,
+    not_found,
+    offer_expired,
+    validation_error,
+)
 from app.core.pagination import clamp_page
 from app.models.auth import User
 from app.models.availability import ListenerAvailabilitySlot
@@ -54,11 +62,13 @@ from app.models.enums import (
 from app.models.profiles import ListenerProfile, VentorProfile
 from app.models.promo import PromoCode, PromoRedemption
 from app.models.rewards import RewardOffer
+from app.services import livekit
 from app.services.reward_offers import is_offer_expired
 from app.models.sessions import (
     Session as VentingSession,
 )
 from app.models.sessions import (
+    SessionCallEvent,
     SessionListenerFeedback,
     SessionPayment,
     SessionRating,
@@ -67,6 +77,8 @@ from app.models.sessions import (
 )
 
 VOICE_CHANGE_FEE = Decimal("1.00")
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -656,30 +668,83 @@ def join_session(
         raise forbidden()
     if session.status not in {SessionStatus.upcoming, SessionStatus.live}:
         raise conflict("Session is not joinable")
+    if not settings.livekit_configured:
+        raise call_service_unavailable()
+    # started_at is set from LiveKit webhooks once both people are in the room.
     if session.status == SessionStatus.upcoming:
         session.status = SessionStatus.live
-        session.started_at = session.started_at or _utc_now()
     if not session.call_channel_id:
         session.call_channel_id = f"venting-{secrets.token_hex(8)}"
-    expires = _utc_now() + timedelta(hours=2)
-    token = jwt.encode(
-        {
-            "sub": str(user.id),
-            "sid": str(session.id),
-            "channel": session.call_channel_id,
-            "type": "call",
-            "exp": expires,
-        },
-        settings.secret_key,
-        algorithm=settings.jwt_algorithm,
+    ttl = timedelta(
+        minutes=(session.duration_minutes or 0) + settings.livekit_join_grace_minutes
+    )
+    # No display name: participants stay anonymous to each other at the media layer.
+    token, expires = livekit.create_join_token(
+        api_key=settings.livekit_api_key,
+        api_secret=settings.livekit_api_secret,
+        room=session.call_channel_id,
+        identity=str(user.id),
+        name=None,
+        ttl=ttl,
     )
     db.commit()
     return JoinCallResponse(
         call_token=token,
         channel_id=session.call_channel_id,
         expires_at=_iso(expires) or "",
-        ice_servers=[{"urls": ["stun:stun.l.google.com:19302"]}],
+        server_url=settings.livekit_url,
+        max_duration_seconds=(session.duration_minutes or 0) * 60,
+        ice_servers=None,
     )
+
+
+_CALL_EVENTS = {
+    "participant_joined",
+    "participant_left",
+    "participant_connection_aborted",
+    "room_finished",
+}
+
+
+def _call_events(db: Session, session_id: UUID) -> list[livekit.CallEvent]:
+    rows = (
+        db.query(SessionCallEvent)
+        .filter(SessionCallEvent.session_id == session_id)
+        .order_by(SessionCallEvent.occurred_at)
+        .all()
+    )
+    return [livekit.CallEvent(r.event, r.identity, r.occurred_at) for r in rows]
+
+
+def _talk_time(
+    db: Session, session: VentingSession, end: datetime
+) -> tuple[int, datetime | None, bool]:
+    """(seconds both were connected, first overlap start, any events recorded)."""
+    events = _call_events(db, session.id)
+    seconds, first = livekit.talk_seconds(
+        events,
+        ventor_identity=str(session.ventor_id),
+        listener_identity=str(session.listener_id),
+        end=end,
+        cap_seconds=(session.duration_minutes or 0) * 60,
+    )
+    return seconds, first, bool(events)
+
+
+def _complete_session(
+    db: Session, session: VentingSession, ended_at: datetime, ended_by: str | None
+) -> None:
+    session.status = SessionStatus.completed
+    session.ended_at = ended_at
+    if ended_by:
+        session.ended_by = ended_by
+    listener = db.get(ListenerProfile, session.listener_id)
+    if listener is not None:
+        listener.session_count = (listener.session_count or 0) + 1
+    ventor = db.get(VentorProfile, session.ventor_id)
+    if ventor is not None:
+        ventor.completed_sessions_count = (ventor.completed_sessions_count or 0) + 1
+        ventor.points_balance = (ventor.points_balance or 0) + 10
 
 
 def end_session(
@@ -696,21 +761,72 @@ def end_session(
     # Idempotent: already completed.
     if session.status == SessionStatus.completed:
         return EndSessionResponse(session_id=str(session.id), status="completed")
-    session.status = SessionStatus.completed
-    session.ended_at = _utc_now()
-    if payload and payload.duration_seconds is not None:
-        session.actual_duration_seconds = payload.duration_seconds
-    if payload and payload.ended_by:
-        session.ended_by = payload.ended_by
-    listener = db.get(ListenerProfile, session.listener_id)
-    if listener is not None:
-        listener.session_count = (listener.session_count or 0) + 1
-    ventor = db.get(VentorProfile, session.ventor_id)
-    if ventor is not None:
-        ventor.completed_sessions_count = (ventor.completed_sessions_count or 0) + 1
-        ventor.points_balance = (ventor.points_balance or 0) + 10
+    now = _utc_now()
+    seconds, first, has_events = _talk_time(db, session, now)
+    if has_events:
+        session.actual_duration_seconds = seconds
+        session.started_at = session.started_at or first
+    elif payload and payload.duration_seconds is not None:
+        # No webhook data (e.g. local dev without a public webhook URL).
+        # TODO(phase-3): never bill from a client-reported duration.
+        logger.warning(
+            "Session %s ended without call events; using client duration", session.id
+        )
+        session.actual_duration_seconds = min(
+            max(payload.duration_seconds, 0), (session.duration_minutes or 0) * 60
+        )
+    _complete_session(db, session, now, payload.ended_by if payload else None)
     db.commit()
     return EndSessionResponse(session_id=str(session.id), status="completed")
+
+
+def record_livekit_event(db: Session, payload: dict) -> None:
+    """Store a verified LiveKit webhook event and update the session it belongs to."""
+    event = payload.get("event")
+    room = (payload.get("room") or {}).get("name")
+    event_id = payload.get("id")
+    if event not in _CALL_EVENTS or not room or not event_id:
+        return
+    session = (
+        db.query(VentingSession)
+        .filter(VentingSession.call_channel_id == room)
+        .one_or_none()
+    )
+    if session is None:
+        return
+    exists = (
+        db.query(SessionCallEvent.id)
+        .filter(SessionCallEvent.provider_event_id == event_id)
+        .first()
+    )
+    if exists is not None:
+        return  # redelivered webhook
+    now = _utc_now()
+    at = livekit.event_time(payload.get("createdAt"), now)
+    identity = (payload.get("participant") or {}).get("identity")
+    db.add(
+        SessionCallEvent(
+            session_id=session.id,
+            provider_event_id=event_id,
+            event=event,
+            identity=identity,
+            occurred_at=at,
+        )
+    )
+    db.flush()
+
+    if session.started_at is None:
+        session.started_at = livekit.both_present_since(
+            _call_events(db, session.id),
+            ventor_identity=str(session.ventor_id),
+            listener_identity=str(session.listener_id),
+        )
+    if event == "room_finished":
+        # Final, authoritative talk time (also corrects an earlier API end).
+        session.actual_duration_seconds, _, _ = _talk_time(db, session, at)
+        if session.status == SessionStatus.live:
+            _complete_session(db, session, at, "system")
+    db.commit()
 
 
 def rate_session(

@@ -51,6 +51,17 @@ class Settings(BaseSettings):
     # Admin portal / GA4 embed (A97)
     ga4_measurement_id: str = ""
 
+    # LiveKit (voice calls). Leave empty to disable joining calls.
+    livekit_url: str = ""  # e.g. wss://<project>.livekit.cloud
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
+    # Extra minutes a join token stays valid past the booked duration.
+    livekit_join_grace_minutes: int = 15
+
+    @property
+    def livekit_configured(self) -> bool:
+        return bool(self.livekit_url and self.livekit_api_key and self.livekit_api_secret)
+
     # Social auth — comma-separated allowlists for this deployment (dev vs prod via env)
     google_client_ids: str = ""
     apple_audiences: str = ""
