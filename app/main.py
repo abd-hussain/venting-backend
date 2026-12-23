@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from os import stat_result
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.health import router as health_router
 from app.api.v1.router import api_router
+from app.api.v1.sessions.room_cleanup import monitor_rooms
 from app.core.config import get_settings
 from app.core.handlers import register_exception_handlers
 from app.services.identity_files import migrate_identity_files
@@ -30,7 +32,16 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         migrate_identity_files(settings)
-        yield
+        monitor = (
+            asyncio.create_task(monitor_rooms(settings)) if settings.livekit_configured else None
+        )
+        try:
+            yield
+        finally:
+            if monitor is not None:
+                monitor.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor
 
     app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
     register_exception_handlers(app)

@@ -656,12 +656,19 @@ Canonical booked / live / history session.
 | `listener_history_outcome` | VARCHAR(16) | ? `accepted` \| `declined` for history UI |
 | `missed_by_listener` | BOOLEAN | default false |
 | `call_channel_id` | VARCHAR(128) | ? VoIP |
+| `room_close_at` | TIMESTAMPTZ | ? Pending LiveKit deletion deadline, including 30 seconds of grace |
 | `cancelled_at` | TIMESTAMPTZ | ? |
 | `cancel_reason` | TEXT | ? |
 | `created_at` | TIMESTAMPTZ | |
 | `updated_at` | TIMESTAMPTZ | |
 
-**Indexes:** `(ventor_id, status, scheduled_at)`, `(listener_id, status, scheduled_at)`
+**Indexes:** `(ventor_id, status, scheduled_at)`, `(listener_id, status, scheduled_at)`, `(room_close_at) WHERE room_close_at IS NOT NULL` for the deadline poller.
+
+Migration 034 queues existing live rooms using scheduled start plus booked length
+and grace (legacy rows without a schedule use start time, then creation time).
+Other rows start with no pending deletion. Join sets the deadline. Only confirmed
+deletion or an already absent room clears it. A failed attempt stays due across
+restarts. Client end and cancellation cannot remove pending work.
 
 ---
 

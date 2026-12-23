@@ -130,11 +130,16 @@ class Session(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     listener_history_outcome = Column(String(16), nullable=True)
     missed_by_listener = Column(Boolean, nullable=False, server_default="false")
     call_channel_id = Column(String(128), nullable=True)
+    room_close_at = Column(DateTime(timezone=True), nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
     cancel_reason = Column(Text, nullable=True)
     ended_by = Column(String(16), nullable=True)
 
     __table_args__ = (
+        Index(
+            "ix_sessions_room_close_at", room_close_at,
+            postgresql_where=room_close_at.is_not(None),
+        ),
         Index("ix_sessions_ventor_status_scheduled", "ventor_id", "status", "scheduled_at"),
         Index(
             "ix_sessions_listener_status_scheduled",

@@ -273,6 +273,27 @@ DATABASE_NAME=ventingDB
 
 ---
 
+### LiveKit call cutoff
+
+Apply migration `034_room_close_at` before starting the updated API. Configure
+`LIVEKIT_URL` (the project's `wss://` URL), `LIVEKIT_API_KEY` and
+`LIVEKIT_API_SECRET` and point the signed webhook at `/v1/webhooks/livekit`.
+Keep at least one API process running with FastAPI lifespan enabled. Each process
+checks for overdue rooms at startup and waits five seconds between scans.
+No separate scheduler is needed.
+
+The deadline is the scheduled start plus the booked minutes and 30 seconds.
+Failed deletions remain pending for the next scan. Downtime delays disconnection.
+Watch for repeated `Room deletion failed` or `Room deadline scan failed` warnings.
+The worker does not award points or calculate talk time. If the finish webhook
+never arrives and neither client ends the call, the session can still show as live.
+
+To verify on dev, keep two test clients connected past the deadline with their
+local timers disabled. Check that both disconnect, another join returns 409,
+and the signed room finish event completes the session once.
+
+---
+
 ## Related repos
 
 | Repo | Role |

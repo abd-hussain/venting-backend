@@ -53,7 +53,7 @@ def post_session(
 @router.post(
     "/{session_id}/join",
     response_model=APISuccessResponse[JoinCallResponse],
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409, 429, 503)},
     summary="Join a live call",
 )
 def post_join(

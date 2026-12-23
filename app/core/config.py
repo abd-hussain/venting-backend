@@ -55,8 +55,6 @@ class Settings(BaseSettings):
     livekit_url: str = ""  # e.g. wss://<project>.livekit.cloud
     livekit_api_key: str = ""
     livekit_api_secret: str = ""
-    # Extra minutes a join token stays valid past the booked duration.
-    livekit_join_grace_minutes: int = 15
 
     @property
     def livekit_configured(self) -> bool:
