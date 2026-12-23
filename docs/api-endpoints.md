@@ -21,7 +21,7 @@
 | Item | Value |
 |------|--------|
 | Base URL | `String.fromEnvironment('BASE_URL')` |
-| Content-Type | `application/json; charset=UTF-8` |
+| Content-Type | `application/json; charset=UTF-8` except multipart uploads and the binary image response in #23a |
 | Auth header | `Authorization: Bearer {accessToken}` |
 | Common headers | `skel-platform`, `skel-os-version`, `skel-app-version`, `skel-installation-id`, `skel-network-type`, `skel-phone-version`, `accept-language` / `skel-accept-language`, `user-agent` |
 | Dates | ISO-8601 UTC (`2026-08-14T12:00:00Z`) |
@@ -725,6 +725,34 @@ Finalizes listener registration after all step saves. JSON body.
 - [ ] First-time onboarding never requires `#23`
 - [ ] Successful resubmit puts the case back in the admin review queue
 - [ ] Field names match `#22` (`identity_document` + `selfie`)
+
+---
+
+### 23a. `GET /v1/listeners/identity-files/{verification_id}/{kind}`
+
+Registration progress (`saved.identity`) and admin identity responses keep
+`identity_document_url` and `selfie_url`. The admin alias `document_front_url`
+matches `identity_document_url` and `document_back_url` stays null. These are
+relative API paths, including for earlier uploads. Resolve against the trusted
+API origin and fetch bytes with the appropriate Authorization header. Never
+put tokens in links. Refresh progress or admin details to replace old static links.
+
+| | |
+|--|--|
+| **Auth** | Bearer access token for the Listener who owns the verification, or an active admin JWT with `identity:read` |
+| **Request** | Verification UUID and kind `identity_document` or `selfie`. No body. |
+| **200** | Image bytes (JPEG, PNG, WebP or GIF), `Cache-Control: private, no-store`. Binary response outside the JSON envelope. |
+| **Errors** | Standard error envelope. 401 missing/invalid credentials, 403 other Listener, Venter or insufficient admin permission, 404 unknown verification or unavailable image, 422 invalid parameters, 429 over 60 reads per authenticated account per minute per worker. |
+
+The API looks up the verification by primary key. New uploads use private file
+keys in the existing text columns. Before serving requests, the server moves
+`static/uploads/identity` to `static-private/legacy` beside the static tree
+on the same filesystem. Existing rows keep their old references. No database
+migration is required. Before replacing an ephemeral server, preserve any
+remaining uploads in private storage. Stop old writers before moving files,
+keep the private directory across deploys and purge any cached public copies.
+A conflicting nonempty legacy directory stops startup to prevent overwrites.
+Missing images return 404 without a public fallback.
 
 ---
 
@@ -2311,7 +2339,8 @@ Empty → `200` + `items: []`. Do **not** 404.
 
 ## Media URLs (static uploads)
 
-Uploaded listener media (`avatar_url`, `voice_intro_url`, registration identity docs, etc.) is stored on disk and exposed as **relative** paths:
+Public listener media (`avatar_url`, `voice_intro_url`) uses **relative** static paths.
+Identity photos require authenticated downloads through #23a.
 
 ```
 /static/uploads/avatars/{user_id}.jpg
@@ -2432,6 +2461,7 @@ Password reset pages are opened from the **email link** (browser / OS), not from
 | 22i | PATCH | `/v1/listeners/register/steps/availability` |
 | 22j | POST | `/v1/listeners/register/complete` |
 | 23 | POST | `/v1/listeners/me/identity-verification` |
+| 23a | GET | `/v1/listeners/identity-files/{verification_id}/{kind}` |
 | 24 | GET | `/v1/listeners/me` |
 | 25 | PATCH | `/v1/listeners/me` |
 | 25b | POST | `/v1/listeners/me/avatar` |

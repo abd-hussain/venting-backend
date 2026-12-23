@@ -34,6 +34,7 @@ from app.models.lookups import (
 )
 from app.models.profiles import ListenerIdentityVerification, ListenerProfile
 from app.models.sessions import SessionRating
+from app.services.identity_files import identity_url
 
 
 def _value(value) -> str:
@@ -233,11 +234,12 @@ def update_listener_metrics(
 
 
 def _identity_detail(row: ListenerIdentityVerification) -> IdentityVerificationDetail:
+    document_url = identity_url(row.id, "identity_document")
     return IdentityVerificationDetail(
         id=str(row.id),
         listener_id=str(row.listener_id),
-        identity_document_url=row.identity_document_url,
-        selfie_url=row.selfie_url,
+        identity_document_url=document_url,
+        selfie_url=identity_url(row.id, "selfie"),
         status=_value(row.status),
         reviewer_note=row.reviewer_note,
         reviewed_by_admin_id=(
@@ -245,7 +247,7 @@ def _identity_detail(row: ListenerIdentityVerification) -> IdentityVerificationD
         ),
         reviewed_at=row.reviewed_at,
         created_at=row.created_at,
-        document_front_url=row.identity_document_url,
+        document_front_url=document_url,
         document_back_url=None,
     )
 

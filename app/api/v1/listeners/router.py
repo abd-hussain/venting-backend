@@ -2,7 +2,9 @@ from uuid import UUID
 
 import json
 
-from fastapi import APIRouter, File, Form, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.api.v1.listeners.parse import form_json_list_raw, parse_session_minutes
 
@@ -13,7 +15,9 @@ from app.api.deps import (
     CurrentVentor,
     DbSession,
     SettingsDep,
+    get_current_user,
 )
+from app.api.v1.admin.deps import AdminPrincipal, get_current_admin
 from app.api.v1.listeners.schemas import (
     AvailabilityPayload,
     DashboardResponse,
@@ -63,6 +67,7 @@ from app.api.v1.sessions.schemas import DeclineRequestBody
 from app.api.v1.listeners.service import (
     acknowledge_tutorial,
     get_dashboard,
+    get_identity_file,
     get_listener_profile,
     get_notification_preferences,
     get_privacy,
@@ -78,8 +83,11 @@ from app.api.v1.listeners.service import (
     upload_voice_intro,
 )
 from app.core.errors import validation_error
+from app.core.exceptions import MainAPIException
 from app.core.responses import success_response
+from app.models.auth import User
 from app.schemas.envelope import APIErrorResponse, APISuccessResponse
+from app.services.identity_files import IdentityKind
 
 router = APIRouter()
 
@@ -346,6 +354,47 @@ async def register_complete(
     body = ListenerRegisterCompleteRequest.model_validate(await request.json())
     data = complete_listener_register(db, current_user, body)
     return success_response(data.model_dump(mode="json"), status_code=status.HTTP_201_CREATED)
+
+
+def _identity_viewer(
+    db: DbSession,
+    settings: SettingsDep,
+    credentials: HTTPAuthorizationCredentials | None = Depends(
+        HTTPBearer(auto_error=False)
+    ),
+) -> User | AdminPrincipal:
+    try:
+        return get_current_user(db, settings, credentials)
+    except MainAPIException as exc:
+        if exc.http_status != 401:
+            raise
+    return get_current_admin(db, settings, credentials)
+
+
+@router.get(
+    "/identity-files/{verification_id}/{kind}",
+    response_class=FileResponse,
+    responses={
+        200: {"content": {"image/*": {"schema": {"type": "string", "format": "binary"}}}},
+        **{code: {"model": APIErrorResponse} for code in (401, 403, 404, 422, 429)},
+    },
+    summary="Download a private Listener identity image (#23a)",
+)
+def download_identity_image(
+    verification_id: UUID,
+    kind: IdentityKind,
+    db: DbSession,
+    settings: SettingsDep,
+    viewer: User | AdminPrincipal = Depends(_identity_viewer),
+) -> FileResponse:
+    path = get_identity_file(db, settings, verification_id, kind, viewer)
+    return FileResponse(
+        path,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post(
