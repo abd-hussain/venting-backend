@@ -9,6 +9,7 @@ venv/
 
 # Uploaded user files (keep directory placeholders)
 static/uploads/**
+static-private/
 !static/uploads/**/.gitkeep
 
 # Node artifact files

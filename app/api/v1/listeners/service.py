@@ -6,12 +6,13 @@ import json
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.api.v1.admin.deps import AdminPrincipal
 from app.api.v1.listeners.schemas import (
     ALLOWED_BREAK_MINUTES,
     ALLOWED_SESSION_MINUTES,
@@ -47,8 +48,16 @@ from app.api.v1.listeners.schemas import (
 from fastapi import status
 
 from app.core.config import Settings
-from app.core.errors import conflict, forbidden, not_found, profile_not_approved, validation_error
+from app.core.errors import (
+    conflict,
+    forbidden,
+    not_found,
+    profile_not_approved,
+    rate_limited,
+    validation_error,
+)
 from app.core.exceptions import MainAPIException
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.models.auth import User
 from app.models.availability import ListenerAvailabilitySettings, ListenerAvailabilitySlot
 from app.models.earnings import ListenerWallet
@@ -81,10 +90,16 @@ from app.models.settings import (
 )
 from app.models.settings import ListenerPrivacySettings as ListenerPrivacySettingsRow
 from app.models.ventor_wellness import VentorFavorite
+from app.services.identity_files import (
+    IMAGE_SUFFIXES,
+    IdentityKind,
+    identity_path,
+    identity_upload_dir,
+)
 from app.services.push_tokens import upsert_push_token
 
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 AUDIO_SUFFIXES = {".m4a", ".aac", ".mp3", ".wav", ".caf"}
+_identity_reads = SlidingWindowRateLimiter(max_requests=60)
 
 RELATIONSHIP_STATUSES = frozenset(
     {"single", "in_relationship", "married", "divorced", "widowed"}
@@ -254,13 +269,49 @@ async def _save_upload(
         )
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{filename}{suffix}"
-    content = await upload.read()
+    content = await upload.read(max_bytes + 1)
     if not content:
         raise validation_error("Uploaded file is empty", ar="الملف المرفوع فارغ")
     if len(content) > max_bytes:
         raise validation_error("Uploaded file is too large", ar="الملف المرفوع كبير جدًا")
     dest.write_bytes(content)
     return "/" + dest.as_posix().lstrip("./")
+
+
+async def save_identity_upload(
+    settings: Settings, listener_id: UUID, upload: UploadFile
+) -> str:
+    # Never overwrite a previously reviewed image on resubmission.
+    saved = await _save_upload(
+        upload,
+        dest_dir=identity_upload_dir(settings, listener_id),
+        filename=uuid4().hex,
+        allowed=IMAGE_SUFFIXES,
+        max_bytes=10 * 1024 * 1024,
+    )
+    return Path(saved).name
+
+
+def get_identity_file(
+    db: Session,
+    settings: Settings,
+    verification_id: UUID,
+    kind: IdentityKind,
+    viewer: User | AdminPrincipal,
+) -> Path:
+    if isinstance(viewer, AdminPrincipal):
+        if not viewer.has("identity:read"):
+            raise forbidden()
+    elif viewer.role != UserRole.listener:
+        raise forbidden()
+    if not _identity_reads.allow(str(viewer.id)):
+        raise rate_limited()
+    row = db.get(ListenerIdentityVerification, verification_id)
+    if row is None:
+        raise not_found("Identity verification")
+    if not isinstance(viewer, AdminPrincipal) and row.listener_id != viewer.id:
+        raise forbidden()
+    return identity_path(settings, row, kind)
 
 
 def _static_url(settings: Settings, *parts: str) -> Path:
@@ -1076,20 +1127,8 @@ async def register_listener(
     if selfie is None or not selfie.filename:
         raise validation_error("selfie is required", ar="صورة السيلفي مطلوبة")
 
-    identity_url = await _save_upload(
-        identity_document,
-        dest_dir=_static_url(settings, "uploads", "identity", str(user.id)),
-        filename="identity_document",
-        allowed=IMAGE_SUFFIXES,
-        max_bytes=10 * 1024 * 1024,
-    )
-    selfie_url = await _save_upload(
-        selfie,
-        dest_dir=_static_url(settings, "uploads", "identity", str(user.id)),
-        filename="selfie",
-        allowed=IMAGE_SUFFIXES,
-        max_bytes=10 * 1024 * 1024,
-    )
+    identity_url = await save_identity_upload(settings, user.id, identity_document)
+    selfie_url = await save_identity_upload(settings, user.id, selfie)
 
     if voice_intro is None or not voice_intro.filename:
         raise validation_error("voice_intro is required", ar="التسجيل الصوتي مطلوب")
@@ -1227,20 +1266,8 @@ async def submit_identity_verification(
     if selfie.filename is None:
         raise validation_error("selfie is required", ar="صورة السيلفي مطلوبة")
 
-    identity_url = await _save_upload(
-        identity_document,
-        dest_dir=_static_url(settings, "uploads", "identity", str(profile.user_id)),
-        filename="identity_document",
-        allowed=IMAGE_SUFFIXES,
-        max_bytes=10 * 1024 * 1024,
-    )
-    selfie_url = await _save_upload(
-        selfie,
-        dest_dir=_static_url(settings, "uploads", "identity", str(profile.user_id)),
-        filename="selfie",
-        allowed=IMAGE_SUFFIXES,
-        max_bytes=10 * 1024 * 1024,
-    )
+    identity_url = await save_identity_upload(settings, profile.user_id, identity_document)
+    selfie_url = await save_identity_upload(settings, profile.user_id, selfie)
     row = ListenerIdentityVerification(
         listener_id=profile.user_id,
         identity_document_url=identity_url,

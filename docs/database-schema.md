@@ -335,12 +335,14 @@ Used for listener KYC documents. **First upload** is created from listener regis
 |--------|------|-------|
 | `id` | UUID | **PK** |
 | `listener_id` | UUID | **FK → listener_profiles** |
-| `identity_document_url` | TEXT | Single government-ID photo (not front/back). Replaces deprecated `document_front_url` |
-| `selfie_url` | TEXT | |
+| `identity_document_url` | TEXT | Private storage key for the single government-ID photo, or its legacy static path |
+| `selfie_url` | TEXT | Private storage key for the selfie, or its legacy static path |
 | `status` | `profile_status` | pending/approved/rejected via under_review |
 | `reviewed_at` | TIMESTAMPTZ | ? |
 | `reviewer_note` | TEXT | ? |
 | `created_at` | TIMESTAMPTZ | |
+
+Build authenticated image URLs from the verification primary key and image kind (#23a). Never expose the stored references. Existing rows need no rewrite.
 
 > **Deprecated (do not use in new code):** `document_front_url`, `document_back_url` — mobile captures **one** ID image + selfie only.
 

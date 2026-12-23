@@ -29,7 +29,6 @@ from app.api.v1.listeners.schemas import (
 )
 from app.api.v1.listeners.service import (
     AUDIO_SUFFIXES,
-    IMAGE_SUFFIXES,
     _apply_availability,
     _boundary_custom_text,
     _catalog_experience_ids,
@@ -47,6 +46,7 @@ from app.api.v1.listeners.service import (
     _validate_relationship_status,
     clear_refill_step,
     get_availability_payload,
+    save_identity_upload,
 )
 from app.core.config import Settings
 from app.core.errors import conflict, forbidden, validation_error
@@ -58,6 +58,7 @@ from app.models.settings import (
     ListenerNotificationPreferences as ListenerNotificationPreferencesRow,
 )
 from app.models.settings import ListenerPrivacySettings as ListenerPrivacySettingsRow
+from app.services.identity_files import IMAGE_SUFFIXES, identity_url
 from app.services.push_tokens import upsert_push_token
 from app.services.registration_progress import (
     LISTENER_REGISTER_STEPS,
@@ -124,8 +125,10 @@ def get_register_progress(db: Session, user: User) -> ListenerRegisterProgressRe
         if "identity" in done:
             identity = _latest_identity(db, user.id)
             saved.identity = ListenerSavedIdentity(
-                identity_document_url=identity.identity_document_url if identity else None,
-                selfie_url=identity.selfie_url if identity else None,
+                identity_document_url=(
+                    identity_url(identity.id, "identity_document") if identity else None
+                ),
+                selfie_url=identity_url(identity.id, "selfie") if identity else None,
             )
         if "about" in done and profile.date_of_birth is not None:
             tags = _load_tag_ids(db, user.id)
@@ -261,38 +264,26 @@ async def save_register_identity_step(
         )
 
     existing = _latest_identity(db, user.id)
-    identity_url = existing.identity_document_url if existing else None
-    selfie_url = existing.selfie_url if existing else None
+    document_key = existing.identity_document_url if existing else None
+    selfie_key = existing.selfie_url if existing else None
 
     if identity_document is not None and identity_document.filename:
-        identity_url = await _save_upload(
-            identity_document,
-            dest_dir=_static_url(settings, "uploads", "identity", str(user.id)),
-            filename="identity_document",
-            allowed=IMAGE_SUFFIXES,
-            max_bytes=10 * 1024 * 1024,
-        )
+        document_key = await save_identity_upload(settings, user.id, identity_document)
     if selfie is not None and selfie.filename:
-        selfie_url = await _save_upload(
-            selfie,
-            dest_dir=_static_url(settings, "uploads", "identity", str(user.id)),
-            filename="selfie",
-            allowed=IMAGE_SUFFIXES,
-            max_bytes=10 * 1024 * 1024,
-        )
+        selfie_key = await save_identity_upload(settings, user.id, selfie)
 
-    if not identity_url:
+    if not document_key:
         raise validation_error(
             "identity_document is required",
             ar="صورة وثيقة الهوية مطلوبة",
         )
-    if not selfie_url:
+    if not selfie_key:
         raise validation_error("selfie is required", ar="صورة السيلفي مطلوبة")
 
     row = ListenerIdentityVerification(
         listener_id=user.id,
-        identity_document_url=identity_url,
-        selfie_url=selfie_url,
+        identity_document_url=document_key,
+        selfie_url=selfie_key,
         status=ProfileStatus.incomplete,
     )
     db.add(row)

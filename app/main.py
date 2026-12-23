@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+from os import stat_result
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -8,11 +10,29 @@ from app.api.v1.health import router as health_router
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.handlers import register_exception_handlers
+from app.services.identity_files import migrate_identity_files
+
+
+class PublicStaticFiles(StaticFiles):
+    def lookup_path(self, path: str) -> tuple[str, stat_result | None]:
+        # Keep old URLs closed even if a backup restores the directory later.
+        full_path, metadata = super().lookup_path(path)
+        if metadata is not None:
+            relative = Path(full_path).relative_to(Path(self.directory).resolve())
+            if relative.as_posix().casefold().startswith("uploads/identity/"):
+                return "", None
+        return full_path, metadata
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, debug=settings.debug)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        migrate_identity_files(settings)
+        yield
+
+    app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
     register_exception_handlers(app)
 
     app.add_middleware(
@@ -28,7 +48,7 @@ def create_app() -> FastAPI:
     static_dir = Path(settings.static_dir)
     static_dir.mkdir(parents=True, exist_ok=True)
     (static_dir / settings.upload_subdir).mkdir(parents=True, exist_ok=True)
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount("/static", PublicStaticFiles(directory=str(static_dir)), name="static")
 
     # Legal / Help WebView HTML (same files for all app flavors).
     web_content = Path(__file__).resolve().parent.parent / "docs" / "static-web"
