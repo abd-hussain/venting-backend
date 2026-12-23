@@ -1,4 +1,4 @@
-"""LiveKit helpers: join tokens, webhook verification, talk-time calculation.
+"""LiveKit helpers: join tokens, room deletion, webhooks and talk time.
 
 Implemented with PyJWT against LiveKit's documented token format (HS256, ``iss`` =
 API key, ``sub`` = identity, ``video`` grant) so no extra SDK is needed.
@@ -15,11 +15,40 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
+import httpx
 import jwt
 
 
 class WebhookVerificationError(Exception):
     """Webhook signature or body hash did not verify."""
+
+
+async def delete_room(
+    client: httpx.AsyncClient, *, url: str, api_key: str, api_secret: str, room: str
+) -> None:
+    """DeleteRoom disconnects everyone. Only a provider not_found counts as absent."""
+    endpoint = httpx.URL(url)
+    if endpoint.scheme not in {"wss", "https"} or not endpoint.host:
+        raise ValueError("LiveKit Cloud requires a secure URL")
+    endpoint = endpoint.copy_with(scheme="https").join("/twirp/livekit.RoomService/DeleteRoom")
+    now = int(datetime.now(timezone.utc).timestamp())
+    # LiveKit requires roomCreate for DeleteRoom. Never return this JWT to clients.
+    token = jwt.encode(
+        {"iss": api_key, "nbf": now, "exp": now + 60, "video": {"roomCreate": True}},
+        api_secret,
+        algorithm="HS256",
+    )
+    response = await client.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {token}"},
+        json={"room": room},
+        timeout=3.0,
+    )
+    if response.status_code == 404 and response.json().get("code") == "not_found":
+        return
+    response.raise_for_status()
+    if response.status_code != 200 or not isinstance(response.json(), dict):
+        raise ValueError("Unexpected LiveKit DeleteRoom response")
 
 
 def create_join_token(

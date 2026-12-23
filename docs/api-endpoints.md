@@ -1311,7 +1311,15 @@ Mobile sends the full current availability object whenever session lengths or br
 |--|--|
 | **Auth** | Bearer (either role) |
 | **Screen** | Enter call |
-| **Response** | `{ call_token, channel_id, expires_at, ice_servers? }` — VoIP provider payload |
+| **Body** | None |
+| **Response** | `{ call_token, channel_id, expires_at, server_url, max_duration_seconds, ice_servers? }` |
+| **Errors** | 401 unauthenticated, 403 nonparticipant, 404 unknown session, 409 outside the call window or session no longer joinable, 429 over 30 attempts per user per minute per worker, 503 LiveKit unavailable |
+
+The call window opens at the scheduled start and closes after the booked minutes
+plus 30 seconds. The listener list suppresses `can_join_now` outside this window.
+`max_duration_seconds` is the booked length without grace. `expires_at` is the
+absolute cutoff, including on reconnect. The server schedules LiveKit room
+deletion before returning credentials. No client timer or end request is required.
 
 ---
 
@@ -1322,6 +1330,9 @@ Mobile sends the full current availability object whenever session lengths or br
 | **Auth** | Bearer |
 | **Body** | optional `{ ended_by: "ventor" \| "listener", duration_seconds }` |
 | **Response** | `{ session_id, status: "completed" }` |
+
+Ending through this API does not cancel scheduled room deletion. Signed LiveKit
+`room_finished` events remain authoritative for talk time, capped at booked minutes.
 
 ---
 

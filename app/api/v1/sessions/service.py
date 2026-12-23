@@ -43,9 +43,11 @@ from app.core.errors import (
     forbidden,
     not_found,
     offer_expired,
+    rate_limited,
     validation_error,
 )
 from app.core.pagination import clamp_page
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.models.auth import User
 from app.models.availability import ListenerAvailabilitySlot
 from app.models.enums import (
@@ -77,6 +79,8 @@ from app.models.sessions import (
 )
 
 VOICE_CHANGE_FEE = Decimal("1.00")
+ROOM_GRACE = timedelta(seconds=30)
+_join_limiter = SlidingWindowRateLimiter(max_requests=30)
 
 logger = logging.getLogger(__name__)
 
@@ -85,12 +89,16 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return _as_utc(value).isoformat().replace("+00:00", "Z")
 
 
 def _parse_scheduled_at(raw: str | None) -> datetime | None:
@@ -421,6 +429,15 @@ def cancel_ventor_session(
     return CancelSessionResponse(session=booked, refunded_to_balance=refunded)
 
 
+def _call_window(session: VentingSession) -> tuple[datetime, datetime]:
+    # Only legacy rows can lack a scheduled start. Never restart the clock on join.
+    start = _as_utc(session.scheduled_at or session.started_at or session.created_at)
+    cutoff = start + timedelta(minutes=session.duration_minutes) + ROOM_GRACE
+    if session.room_close_at is not None:
+        cutoff = min(cutoff, _as_utc(session.room_close_at))
+    return start, cutoff
+
+
 def list_listener_sessions(
     db: Session,
     listener: User,
@@ -455,9 +472,12 @@ def list_listener_sessions(
     for session in rows:
         ventor = db.get(VentorProfile, session.ventor_id)
         payment = _payment_for(db, session.id)
-        can_join = session.status in {SessionStatus.upcoming, SessionStatus.live}
-        if session.scheduled_at and session.status == SessionStatus.upcoming:
-            can_join = abs((session.scheduled_at - now).total_seconds()) <= 15 * 60
+        start, cutoff = _call_window(session)
+        can_join = start <= now < cutoff and session.status in {
+            SessionStatus.upcoming, SessionStatus.live
+        }
+        if session.status == SessionStatus.upcoming:
+            can_join = can_join and now - start <= timedelta(minutes=15)
         items.append(
             ListenerSessionItem(
                 id=str(session.id),
@@ -470,7 +490,7 @@ def list_listener_sessions(
                 tags=list(session.tags) if session.tags else None,
                 speech_language=session.speech_language,
                 is_waiting=session.status == SessionStatus.upcoming,
-                can_join_now=can_join and session.status != SessionStatus.cancelled,
+                can_join_now=can_join,
                 is_video_call=session.call_mode == CallMode.video,
                 ventor_rating=_ventor_avg_rating(db, session.ventor_id),
                 status_label=session.status.value,
@@ -661,7 +681,9 @@ def join_session(
     session_id: UUID,
     settings: Settings,
 ) -> JoinCallResponse:
-    session = db.get(VentingSession, session_id)
+    if not _join_limiter.allow(str(user.id)):
+        raise rate_limited()
+    session = db.get(VentingSession, session_id, with_for_update=True)
     if session is None:
         raise not_found("Session")
     if user.id not in {session.ventor_id, session.listener_id}:
@@ -670,14 +692,19 @@ def join_session(
         raise conflict("Session is not joinable")
     if not settings.livekit_configured:
         raise call_service_unavailable()
+    now = _utc_now()
+    start, cutoff = _call_window(session)
+    if not start <= now < cutoff:
+        raise conflict(
+            "Outside the booked call window",
+            ar="لا يمكن الانضمام خارج وقت المكالمة المحجوز.",
+        )
     # started_at is set from LiveKit webhooks once both people are in the room.
     if session.status == SessionStatus.upcoming:
         session.status = SessionStatus.live
     if not session.call_channel_id:
         session.call_channel_id = f"venting-{secrets.token_hex(8)}"
-    ttl = timedelta(
-        minutes=(session.duration_minutes or 0) + settings.livekit_join_grace_minutes
-    )
+    session.room_close_at = cutoff
     # No display name: participants stay anonymous to each other at the media layer.
     token, expires = livekit.create_join_token(
         api_key=settings.livekit_api_key,
@@ -685,7 +712,8 @@ def join_session(
         room=session.call_channel_id,
         identity=str(user.id),
         name=None,
-        ttl=ttl,
+        ttl=cutoff - now,
+        now=now,
     )
     db.commit()
     return JoinCallResponse(
@@ -713,7 +741,7 @@ def _call_events(db: Session, session_id: UUID) -> list[livekit.CallEvent]:
         .order_by(SessionCallEvent.occurred_at)
         .all()
     )
-    return [livekit.CallEvent(r.event, r.identity, r.occurred_at) for r in rows]
+    return [livekit.CallEvent(r.event, r.identity, _as_utc(r.occurred_at)) for r in rows]
 
 
 def _talk_time(
@@ -753,7 +781,7 @@ def end_session(
     session_id: UUID,
     payload: EndSessionRequest | None = None,
 ) -> EndSessionResponse:
-    session = db.get(VentingSession, session_id)
+    session = db.get(VentingSession, session_id, with_for_update=True)
     if session is None:
         raise not_found("Session")
     if user.id not in {session.ventor_id, session.listener_id}:
@@ -790,6 +818,7 @@ def record_livekit_event(db: Session, payload: dict) -> None:
     session = (
         db.query(VentingSession)
         .filter(VentingSession.call_channel_id == room)
+        .with_for_update()
         .one_or_none()
     )
     if session is None:
@@ -803,6 +832,12 @@ def record_livekit_event(db: Session, payload: dict) -> None:
         return  # redelivered webhook
     now = _utc_now()
     at = livekit.event_time(payload.get("createdAt"), now)
+    if event == "participant_joined":
+        # A legacy token can recreate a room even while DeleteRoom is returning.
+        # Queue it immediately with a new timestamp so the old scan can't clear it.
+        _, cutoff = _call_window(session)
+        if session.room_close_at is None or now >= cutoff:
+            session.room_close_at = max(now, cutoff)
     identity = (payload.get("participant") or {}).get("identity")
     db.add(
         SessionCallEvent(
