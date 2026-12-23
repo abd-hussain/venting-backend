@@ -1315,7 +1315,9 @@ check #43 before retrying. A conflicting retry returns 409.
 | **Auth** | Bearer (listener) |
 | **Notes** | Assigned listener only, no body. Rechecks eligibility, availability and conflicts. |
 | **Response** | `{ session_id, status: "accepted" }` with the original booking ID. Same result while accepted. |
-| **Errors** | 404 unknown, other listener or unavailable profile, 409 for closed request, changed availability or conflict |
+| **Errors** | 404 unknown request, other listener or unavailable listener profile. 409 for a closed request, changed availability, booking conflict or an inactive, deleted or currently suspended ventor account. |
+
+If the ventor account is unavailable, the request stays `requested` and no payment is created.
 
 ---
 
@@ -1345,6 +1347,8 @@ plus 30 seconds. The listener list suppresses `can_join_now` outside this window
 `max_duration_seconds` is the booked length without grace. `expires_at` is the
 absolute cutoff, including on reconnect. The server schedules LiveKit room
 deletion before returning credentials. No client timer or end request is required.
+The first successful join request sets the session to `live`. Only LiveKit events
+can confirm that both participants were in the room together.
 
 ---
 
@@ -1357,9 +1361,14 @@ deletion before returning credentials. No client timer or end request is require
 | **Response** | `{ session_id, status: "completed" }` |
 
 Only participants can end a live session (403 for other users, 409 for invalid state).
+Until LiveKit confirms both participants were connected at the same time, `/end`
+returns 409 and the session stays `live`. Clients should reconnect after connection
+loss and reserve `/end` for an intentional hang-up.
 Completed retries succeed. The server derives the ending role from the caller and ignores client duration.
 Ending through this API does not cancel scheduled room deletion. Signed LiveKit
 `room_finished` events remain authoritative for talk time, capped at booked minutes.
+A `room_finished` event completes a live session only if both participants connected
+together. Otherwise it stays `live` and cannot be rated.
 
 ---
 

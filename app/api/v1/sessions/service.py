@@ -546,8 +546,16 @@ def accept_session_request(
     if session.status == SessionStatus.accepted:
         return AcceptRequestResponse(session_id=str(session.id), status="accepted")
     profile = lock_calendars(db, session.ventor_id, listener.id)
+    ventor = db.get(User, session.ventor_id, with_for_update=True, populate_existing=True)
     now = _utc_now()
     _require_open(session, req, now)
+    if (
+        ventor is None
+        or not ventor.is_active
+        or ventor.deleted_at is not None
+        or (ventor.suspended_until is not None and _as_utc(ventor.suspended_until) > now)
+    ):
+        raise conflict("Ventor account is unavailable", ar="حساب المتحدث غير متاح")
     require_slot(db, profile, session.ventor_id, _as_utc(session.scheduled_at),
                  session.duration_minutes, now, exclude=session.id)
     req.status = SessionRequestStatus.accepted
@@ -725,6 +733,11 @@ def end_session(
         raise conflict("Only live sessions can end", ar="يمكن إنهاء الجلسات الجارية فقط")
     now = _utc_now()
     seconds, first, has_events = _talk_time(db, session, now)
+    if session.started_at is None and first is None:
+        raise conflict(
+            "Both participants must connect before ending the session",
+            ar="يجب أن يتصل الطرفان معًا قبل إنهاء الجلسة",
+        )
     if has_events:
         session.actual_duration_seconds = seconds
         session.started_at = session.started_at or first
@@ -784,7 +797,7 @@ def record_livekit_event(db: Session, payload: dict) -> None:
     if event == "room_finished":
         # Final, authoritative talk time (also corrects an earlier API end).
         session.actual_duration_seconds, _, _ = _talk_time(db, session, at)
-        if session.status == SessionStatus.live:
+        if session.status == SessionStatus.live and session.started_at is not None:
             _complete_session(db, session, at, "system")
     db.commit()
 
