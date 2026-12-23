@@ -3,10 +3,11 @@ name: Build and Deploy
 on:
   push:
     branches:
-      - development
+      - development # dev server
+      - main # production server; only the founder merges here
 
 concurrency:
-  group: heroku-deploy-venting
+  group: heroku-deploy-venting-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -39,11 +40,11 @@ jobs:
       - name: Deploy to Heroku
         env:
           HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          HEROKU_APP_NAME: ${{ secrets.HEROKU_APP_NAME }}
+          HEROKU_APP_NAME: ${{ github.ref_name == 'main' && secrets.HEROKU_APP_NAME_PROD || github.ref_name == 'development' && secrets.HEROKU_APP_NAME || '' }}
         run: |
           set -euo pipefail
           if [ -z "${HEROKU_API_KEY:-}" ] || [ -z "${HEROKU_APP_NAME:-}" ]; then
-            echo "Missing HEROKU_API_KEY or HEROKU_APP_NAME secrets"
+            echo "Missing secret for branch ${{ github.ref_name }}: HEROKU_API_KEY, and HEROKU_APP_NAME (development) or HEROKU_APP_NAME_PROD (main)"
             exit 1
           fi
           git remote add heroku "https://heroku:${HEROKU_API_KEY}@git.heroku.com/${HEROKU_APP_NAME}.git"
