@@ -141,6 +141,12 @@ def _presence(
     for ev in events:
         if ev.at >= close:
             break
+        # A lone visitor can empty the room and another can recreate it later.
+        if ev.event == "room_finished":
+            if open_at is not None:
+                intervals.append((open_at, ev.at))
+                open_at = None
+            continue
         if ev.identity != identity:
             continue
         if ev.event == "participant_joined" and open_at is None:
@@ -153,6 +159,45 @@ def _presence(
     return intervals
 
 
+@dataclass(frozen=True)
+class Attendance:
+    ventor_present: bool
+    listener_present: bool
+    first_overlap: datetime | None
+    seconds: int
+
+
+def attendance(
+    events: Iterable[CallEvent],
+    *,
+    ventor_identity: str,
+    listener_identity: str,
+    end: datetime,
+    start: datetime | None = None,
+) -> Attendance:
+    """Count individual visits separately from shared time in [start, end)."""
+    ordered = sorted(events, key=lambda e: e.at)
+
+    def visits(identity: str) -> list[tuple[datetime, datetime]]:
+        intervals = _presence(ordered, identity, end)
+        if start is None:
+            return intervals
+        # A same-second join and leave is a visit but cannot prove shared time.
+        return [(max(begin, start), stop) for begin, stop in intervals
+                if begin >= start or stop > start]
+
+    a, b = visits(ventor_identity), visits(listener_identity)
+    total = 0.0
+    first: datetime | None = None
+    for a_start, a_end in a:
+        for b_start, b_end in b:
+            begin, stop = max(a_start, b_start), min(a_end, b_end)
+            if stop > begin:
+                total += (stop - begin).total_seconds()
+                first = begin if first is None else min(first, begin)
+    return Attendance(bool(a), bool(b), first, int(total))
+
+
 def talk_seconds(
     events: Iterable[CallEvent],
     *,
@@ -160,41 +205,18 @@ def talk_seconds(
     listener_identity: str,
     end: datetime,
     cap_seconds: int,
+    start: datetime | None = None,
 ) -> tuple[int, datetime | None]:
-    """Seconds both participants were in the room together, capped.
-
-    Returns ``(seconds, first_overlap_start)``. Presence still open at ``end``
-    (or at ``room_finished``, whichever is first) is closed there.
-    """
-    ordered = sorted(events, key=lambda e: e.at)
-    finished = [e.at for e in ordered if e.event == "room_finished"]
-    close = min([end, *finished])
-    a = _presence(ordered, ventor_identity, close)
-    b = _presence(ordered, listener_identity, close)
-    total = 0.0
-    first: datetime | None = None
-    for a_start, a_end in a:
-        for b_start, b_end in b:
-            start, stop = max(a_start, b_start), min(a_end, b_end)
-            if stop > start:
-                total += (stop - start).total_seconds()
-                first = start if first is None else min(first, start)
-    return min(int(total), cap_seconds), first
+    result = attendance(events, ventor_identity=ventor_identity,
+                        listener_identity=listener_identity, start=start, end=end)
+    return min(result.seconds, cap_seconds), result.first_overlap
 
 
 def both_present_since(
     events: Iterable[CallEvent], *, ventor_identity: str, listener_identity: str
 ) -> datetime | None:
     """Earliest moment both participants were in the room (open presence counts)."""
-    ordered = sorted(events, key=lambda e: e.at)
-    far = datetime.max.replace(tzinfo=timezone.utc)
-    a = _presence(ordered, ventor_identity, far)
-    b = _presence(ordered, listener_identity, far)
-    starts = [
-        max(a_start, b_start)
-        for a_start, a_end in a
-        for b_start, b_end in b
-        if min(a_end, b_end) >= max(a_start, b_start)
-        and not (a_end == a_start or b_end == b_start)
-    ]
-    return min(starts) if starts else None
+    return attendance(
+        events, ventor_identity=ventor_identity, listener_identity=listener_identity,
+        end=datetime.max.replace(tzinfo=timezone.utc),
+    ).first_overlap

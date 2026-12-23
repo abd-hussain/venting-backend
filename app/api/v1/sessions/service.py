@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import secrets
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.v1.catalogs.service import assert_active_language
@@ -88,6 +89,12 @@ ROOM_GRACE = timedelta(seconds=30)
 _join_limiter = SlidingWindowRateLimiter(max_requests=30)
 _book_limiter = SlidingWindowRateLimiter(max_requests=30)
 _slots_limiter = SlidingWindowRateLimiter(max_requests=60)
+
+# No-shows predating migration 036 retain their original Listener classification.
+_LISTENER_MISSED = and_(
+    VentingSession.status == SessionStatus.no_show,
+    or_(VentingSession.missed_by_listener.is_(True), VentingSession.missed_by_ventor.is_(None)),
+)
 
 
 def _utc_now() -> datetime:
@@ -382,7 +389,7 @@ def list_listener_sessions(
             VentingSession.status.in_([SessionStatus.accepted, SessionStatus.live])
         )
     elif filter_name == "missed":
-        query = query.filter(VentingSession.status == SessionStatus.no_show)
+        query = query.filter(_LISTENER_MISSED)
     else:
         query = query.filter(
             VentingSession.status.in_(
@@ -392,14 +399,15 @@ def list_listener_sessions(
         )
     total = query.with_entities(func.count(VentingSession.id)).scalar() or 0
     rows = (
-        query.order_by(VentingSession.scheduled_at.desc().nullslast())
+        query.add_columns(_LISTENER_MISSED.label("is_missed"))
+        .order_by(VentingSession.scheduled_at.desc().nullslast())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
     items: list[ListenerSessionItem] = []
     now = _utc_now()
-    for session in rows:
+    for session, is_missed in rows:
         ventor = db.get(VentorProfile, session.ventor_id)
         payment = _payment_for(db, session.id)
         start, cutoff = _call_window(session)
@@ -423,7 +431,7 @@ def list_listener_sessions(
                 ventor_rating=_ventor_avg_rating(db, session.ventor_id),
                 status_label=session.status.value,
                 session_cost=float(payment.amount_paid) if payment else None,
-                is_missed=session.status == SessionStatus.no_show,
+                is_missed=is_missed,
                 history_outcome=session.listener_history_outcome,
             )
         )
@@ -458,7 +466,7 @@ def session_stats(db: Session, listener: User) -> SessionStatsResponse:
         db.query(func.count(VentingSession.id))
         .filter(
             VentingSession.listener_id == listener.id,
-            VentingSession.status == SessionStatus.no_show,
+            _LISTENER_MISSED,
         )
         .scalar()
         or 0
@@ -673,29 +681,61 @@ _CALL_EVENTS = {
 }
 
 
-def _call_events(db: Session, session_id: UUID) -> list[livekit.CallEvent]:
+def _call_events(db: Session, session_ids: list[UUID]) -> dict[UUID, list[livekit.CallEvent]]:
+    by_session = defaultdict(list)
     rows = (
-        db.query(SessionCallEvent)
-        .filter(SessionCallEvent.session_id == session_id)
-        .order_by(SessionCallEvent.occurred_at)
-        .all()
+        db.query(SessionCallEvent.session_id, SessionCallEvent.event,
+                 SessionCallEvent.identity, SessionCallEvent.occurred_at)
+        .filter(SessionCallEvent.session_id.in_(session_ids))
+        .order_by(SessionCallEvent.session_id, SessionCallEvent.occurred_at, SessionCallEvent.created_at)
     )
-    return [livekit.CallEvent(r.event, r.identity, _as_utc(r.occurred_at)) for r in rows]
+    for row in rows:
+        by_session[row.session_id].append(
+            livekit.CallEvent(row.event, row.identity, _as_utc(row.occurred_at))
+        )
+    return by_session
 
 
-def _talk_time(
-    db: Session, session: VentingSession, end: datetime
-) -> tuple[int, datetime | None, bool]:
-    """(seconds both were connected, first overlap start, any events recorded)."""
-    events = _call_events(db, session.id)
-    seconds, first = livekit.talk_seconds(
+def _attendance(
+    session: VentingSession, events: list[livekit.CallEvent], end: datetime | None = None,
+) -> livekit.Attendance:
+    start, cutoff = _call_window(session)
+    return livekit.attendance(
         events,
         ventor_identity=str(session.ventor_id),
         listener_identity=str(session.listener_id),
-        end=end,
-        cap_seconds=(session.duration_minutes or 0) * 60,
+        start=start,
+        end=min(end, cutoff) if end else cutoff,
     )
-    return seconds, first, bool(events)
+
+
+def _apply_attendance(session: VentingSession, result: livekit.Attendance) -> None:
+    """Apply a closed window, including corrections from delayed signed events."""
+    session.started_at = result.first_overlap
+    if result.first_overlap is None:
+        session.status = SessionStatus.no_show
+        session.missed_by_ventor = not result.ventor_present
+        session.missed_by_listener = not result.listener_present
+        session.ended_at = _call_window(session)[1]
+        session.actual_duration_seconds = 0
+    elif session.status == SessionStatus.no_show:
+        # The join window remains closed. Only the normal end paths can complete it.
+        session.status = SessionStatus.live
+        session.missed_by_ventor = None
+        session.missed_by_listener = False
+        session.ended_at = None
+        session.actual_duration_seconds = None
+
+
+def check_no_shows(db: Session, sessions: list[VentingSession], now: datetime) -> None:
+    """Read the batch's events after taking session locks shared with webhooks."""
+    if not sessions:
+        return
+    events = _call_events(db, [s.id for s in sessions])
+    for session in sessions:
+        if (session.status in (SessionStatus.accepted, SessionStatus.live)
+                and session.started_at is None and now >= _call_window(session)[1]):
+            _apply_attendance(session, _attendance(session, events[session.id]))
 
 
 def _complete_session(
@@ -732,15 +772,16 @@ def end_session(
     if session.status != SessionStatus.live:
         raise conflict("Only live sessions can end", ar="يمكن إنهاء الجلسات الجارية فقط")
     now = _utc_now()
-    seconds, first, has_events = _talk_time(db, session, now)
-    if session.started_at is None and first is None:
+    events = _call_events(db, [session.id])[session.id]
+    result = _attendance(session, events, now)
+    if session.started_at is None and result.first_overlap is None:
         raise conflict(
             "Both participants must connect before ending the session",
             ar="يجب أن يتصل الطرفان معًا قبل إنهاء الجلسة",
         )
-    if has_events:
-        session.actual_duration_seconds = seconds
-        session.started_at = session.started_at or first
+    if events:
+        session.actual_duration_seconds = min(result.seconds, session.duration_minutes * 60)
+        session.started_at = session.started_at or result.first_overlap
     _complete_session(db, session, now, user.role.value)
     db.commit()
     return EndSessionResponse(session_id=str(session.id), status="completed")
@@ -753,10 +794,13 @@ def record_livekit_event(db: Session, payload: dict) -> None:
     event_id = payload.get("id")
     if event not in _CALL_EVENTS or not room or not event_id:
         return
+    # Autoflush is off. Preserve pending changes before refreshing the locked row.
+    db.flush()
     session = (
         db.query(VentingSession)
         .filter(VentingSession.call_channel_id == room)
         .with_for_update()
+        .populate_existing()
         .one_or_none()
     )
     if session is None:
@@ -788,17 +832,25 @@ def record_livekit_event(db: Session, payload: dict) -> None:
     )
     db.flush()
 
-    if session.started_at is None:
-        session.started_at = livekit.both_present_since(
-            _call_events(db, session.id),
-            ventor_identity=str(session.ventor_id),
-            listener_identity=str(session.listener_id),
-        )
-    if event == "room_finished":
-        # Final, authoritative talk time (also corrects an earlier API end).
-        session.actual_duration_seconds, _, _ = _talk_time(db, session, at)
-        if session.status == SessionStatus.live and session.started_at is not None:
-            _complete_session(db, session, at, "system")
+    assessed = session.status == SessionStatus.no_show and session.missed_by_ventor is not None
+    if assessed or session.status in (SessionStatus.live, SessionStatus.completed):
+        events = _call_events(db, [session.id])[session.id]
+        result = _attendance(session, events)
+        if assessed:
+            _apply_attendance(session, result)
+        elif session.status == SessionStatus.live:
+            session.started_at = result.first_overlap
+        # A delayed join can follow its finish webhook. Use the first finish
+        # after shared time, ignoring empty waiting rooms and later recreations.
+        finish = next((
+            e.at for e in events if e.event == "room_finished"
+            and (result.first_overlap is None or e.at > result.first_overlap)
+        ), None)
+        if finish and session.status in (SessionStatus.live, SessionStatus.completed):
+            final = _attendance(session, events, finish)
+            session.actual_duration_seconds = min(final.seconds, session.duration_minutes * 60)
+            if session.status == SessionStatus.live and final.first_overlap is not None:
+                _complete_session(db, session, finish, "system")
     db.commit()
 
 

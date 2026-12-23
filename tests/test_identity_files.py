@@ -58,6 +58,8 @@ def db():
 def settings(tmp_path, monkeypatch):
     settings = Settings(static_dir=str(tmp_path / "static"), secret_key=token_hex(32))
     monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    # Lifespan runs against a profile-only fixture with no booking database.
+    monkeypatch.setattr("app.api.v1.sessions.deadlines.scan_bookings", lambda now: None)
     return settings
 
 

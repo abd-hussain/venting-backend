@@ -273,9 +273,21 @@ DATABASE_NAME=ventingDB
 
 ---
 
+### Booking deadlines
+
+Apply migration `036_session_attendance` before starting the API. Each API
+process with lifespan enabled scans up to 100 overdue scheduled bookings at
+startup and every five seconds, independently of LiveKit room deletion. Unanswered
+requests expire at the start. At the join cutoff a booking without any shared
+time becomes `no_show`. See the two absence flags in the schema before using
+this information for payments. A webhook outage can hide attendance. Delayed
+signed events can correct the result. No payment changes are made here.
+Failed transactions roll back and retry on the next pass. Watch for repeated
+`Booking deadline scan failed` errors.
+
 ### LiveKit call cutoff
 
-Apply migration `034_room_close_at` before starting the updated API. Configure
+Configure
 `LIVEKIT_URL` (the project's `wss://` URL), `LIVEKIT_API_KEY` and
 `LIVEKIT_API_SECRET` and point the signed webhook at `/v1/webhooks/livekit`.
 Keep at least one API process running with FastAPI lifespan enabled. Each process
