@@ -22,7 +22,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.v1.sessions import room_cleanup, service
+from app.api.v1.sessions import deadlines, room_cleanup, service
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import create_access_token
@@ -65,6 +65,7 @@ def db(monkeypatch):
     Base.metadata.create_all(engine, tables=[model.__table__ for model in models])
     factory = sessionmaker(engine, autoflush=False)
     monkeypatch.setattr(room_cleanup, "SessionLocal", factory)
+    monkeypatch.setattr(deadlines, "SessionLocal", factory)
     with factory() as db:
         yield db
     engine.dispose()
@@ -279,6 +280,7 @@ def test_lifespan_scans_on_startup_and_retries_after_db_error(settings, monkeypa
             raise RuntimeError("database unavailable")
         recovered.set()
 
+    monkeypatch.setattr(deadlines, "scan_bookings", lambda now: None)
     monkeypatch.setattr(room_cleanup, "close_due_rooms", scan)
     monkeypatch.setattr(room_cleanup, "POLL_SECONDS", 0.01)
     with TestClient(create_app()):

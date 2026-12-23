@@ -661,7 +661,8 @@ under PostgreSQL READ COMMITTED. Decisions and cancellations lock the session ro
 | `chosen_reason` | VARCHAR(120) | ? |
 | `tags` | TEXT[] | |
 | `listener_history_outcome` | VARCHAR(16) | ? `accepted` \| `declined` for history UI |
-| `missed_by_listener` | BOOLEAN | default false |
+| `missed_by_listener` | BOOLEAN | default false, true if Listener absent |
+| `missed_by_ventor` | BOOLEAN | ? true if Venter absent, NULL if unassessed |
 | `call_channel_id` | VARCHAR(128) | ? VoIP |
 | `room_close_at` | TIMESTAMPTZ | ? Pending LiveKit deletion deadline, including 30 seconds of grace |
 | `cancelled_at` | TIMESTAMPTZ | ? |
@@ -669,7 +670,22 @@ under PostgreSQL READ COMMITTED. Decisions and cancellations lock the session ro
 | `created_at` | TIMESTAMPTZ | |
 | `updated_at` | TIMESTAMPTZ | |
 
-**Indexes:** `(ventor_id, status, scheduled_at)`, `(listener_id, status, scheduled_at)`, `(room_close_at) WHERE room_close_at IS NOT NULL` for the deadline poller.
+**Indexes:** `(ventor_id, status, scheduled_at)`, `(listener_id, status, scheduled_at)`, `(room_close_at) WHERE room_close_at IS NOT NULL` for the deadline poller, `(status, scheduled_at)` for booking scans.
+
+Migration 036 leaves existing rows unassessed. The next scans catch up overdue
+scheduled bookings. Terminal history, including old no-shows, is preserved.
+Scans lock the session like decisions and webhooks, skipping locked rows until
+the next pass. Expiry changes both requested rows. A no-show retains the accepted
+request, records zero shared seconds and ends at the booked cutoff including grace.
+For assessed `no_show` rows read both flags together. Two true flags mean neither
+joined, two false flags mean separate visits without overlap. Never infer a
+Venter absence from the Listener flag alone. Late signed events can correct these
+observations. Missing webhooks can look like absence, so verify delivery before billing.
+
+Attendance uses `session_call_events` (migration 033), keyed by unique
+`provider_event_id` with index `(session_id, occurred_at)`. A participant's
+`participant_joined` opens presence until leave, connection abort, room finish
+or cutoff. Only the booked identities count.
 
 Migration 034 queues existing live rooms using scheduled start plus booked length
 and grace (legacy rows without a schedule use start time, then creation time).

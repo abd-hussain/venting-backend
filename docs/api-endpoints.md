@@ -1237,8 +1237,14 @@ break on either side. Adjacent blocks are allowed with zero break. The server re
 | **Errors** | 401 unauthenticated, 403 wrong role or missing profile, 404 unavailable listener, 422 malformed input or past start, 409 unavailable slot or overlap, 429 over 30 attempts per user per minute per worker |
 
 Session states are `requested → accepted → live → completed`, `requested → declined` or
-`expired`, `requested` or `accepted → cancelled`, and `accepted → no_show`.
-Automatic expiry and no-show processing are deferred. Requests close at the start time.
+`expired`, `requested` or `accepted → cancelled`, and `accepted` or `live → no_show`.
+Requests close at the scheduled start. The server expires the unanswered request
+and its session together on the next scan, even when nobody opens the app.
+At the end of the join window (#51), a booking with no shared time becomes
+`no_show`. Only signed LiveKit participant events establish attendance. Issuing
+a token does not count. If both joined separately, neither is marked absent.
+Late events from the window can correct attendance and restore a confirmed call.
+Absence flags are internal. This processing does not charge or refund anyone.
 Concurrent submissions for overlapping slots produce one booking. After a lost response
 check #43 before retrying. A conflicting retry returns 409.
 
@@ -1368,7 +1374,7 @@ Completed retries succeed. The server derives the ending role from the caller an
 Ending through this API does not cancel scheduled room deletion. Signed LiveKit
 `room_finished` events remain authoritative for talk time, capped at booked minutes.
 A `room_finished` event completes a live session only if both participants connected
-together. Otherwise it stays `live` and cannot be rated.
+together. Otherwise it stays `live` until the join window closes and cannot be rated.
 
 ---
 
