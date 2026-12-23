@@ -22,6 +22,7 @@ from app.api.v1.admin.sessions.schemas import (
     SessionTimeline,
     TimelineEvent,
 )
+from app.api.v1.sessions.booking import cancel_booking
 from app.core.errors import not_found, validation_error
 from app.core.pagination import clamp_page
 from app.models.enums import PaymentStatus, SessionRequestStatus, SessionStatus
@@ -210,18 +211,15 @@ def cancel_session(
     session = (
         db.query(VentingSession)
         .filter(VentingSession.id == session_id)
+        .with_for_update()
         .one_or_none()
     )
     if session is None:
         raise not_found("Session")
     if session.status == SessionStatus.cancelled:
         return SessionActionResponse(id=str(session.id), status="cancelled")
-    if session.status == SessionStatus.completed:
-        raise validation_error("Completed sessions cannot be cancelled")
     before = {"status": _value(session.status), "cancel_reason": session.cancel_reason}
-    session.status = SessionStatus.cancelled
-    session.cancelled_at = datetime.now(timezone.utc)
-    session.cancel_reason = reason or "Cancelled by admin"
+    cancel_booking(db, session, datetime.now(timezone.utc), reason or "Cancelled by admin")
     write_audit(
         db,
         admin_user_id=admin.id,

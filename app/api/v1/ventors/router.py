@@ -452,7 +452,7 @@ def ventor_session_detail(
 @router.post(
     "/me/sessions/{session_id}/cancel",
     response_model=APISuccessResponse,
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="Cancel a booked session",
 )
 def ventor_session_cancel(

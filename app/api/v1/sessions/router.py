@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, status
 
-from app.api.deps import CurrentVentor, CurrentUser, DbSession, SettingsDep
+from app.api.deps import CurrentListener, CurrentVentor, CurrentUser, DbSession, SettingsDep
 from app.api.v1.sessions.schemas import (
     BookSessionRequest,
     EndSessionRequest,
@@ -34,11 +34,7 @@ router = APIRouter()
     "",
     status_code=status.HTTP_201_CREATED,
     response_model=APISuccessResponse[VentorBookedSession],
-    responses={
-        401: {"model": APIErrorResponse},
-        404: {"model": APIErrorResponse},
-        422: {"model": APIErrorResponse},
-    },
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409, 422, 429)},
     summary="Book a session with a listener",
 )
 def post_session(
@@ -69,7 +65,7 @@ def post_join(
 @router.post(
     "/{session_id}/end",
     response_model=APISuccessResponse[EndSessionResponse],
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="End a live session",
 )
 def post_end(
@@ -85,13 +81,13 @@ def post_end(
 @router.post(
     "/{session_id}/rating",
     response_model=APISuccessResponse[RatingResponse],
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="Ventor rates a completed session",
 )
 def post_rating(
     session_id: UUID,
     body: RatingRequest,
-    current_user: CurrentUser,
+    current_user: CurrentVentor,
     db: DbSession,
 ):
     data = rate_session(db, current_user, session_id, body)
@@ -101,13 +97,13 @@ def post_rating(
 @router.post(
     "/{session_id}/feedback",
     response_model=APISuccessResponse[OkResponse],
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="Listener feedback after a session",
 )
 def post_feedback(
     session_id: UUID,
     body: FeedbackRequest,
-    current_user: CurrentUser,
+    current_user: CurrentListener,
     db: DbSession,
 ):
     data = submit_feedback(db, current_user, session_id, body)

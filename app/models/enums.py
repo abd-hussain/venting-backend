@@ -53,7 +53,7 @@ class CallMode(str, enum.Enum):
 
 
 class SessionRequestStatus(str, enum.Enum):
-    pending = "pending"
+    requested = "requested"
     accepted = "accepted"
     declined = "declined"
     expired = "expired"
@@ -61,11 +61,14 @@ class SessionRequestStatus(str, enum.Enum):
 
 
 class SessionStatus(str, enum.Enum):
-    upcoming = "upcoming"
+    requested = "requested"
+    accepted = "accepted"
     live = "live"
     completed = "completed"
     cancelled = "cancelled"
-    missed = "missed"
+    declined = "declined"
+    expired = "expired"
+    no_show = "no_show"
 
 
 class PaymentStatus(str, enum.Enum):

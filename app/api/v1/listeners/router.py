@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import UUID
 
 import json
@@ -63,7 +64,7 @@ from app.api.v1.listeners.earnings_service import (
     CreatePayoutRequest,
     UpsertPayoutMethodRequest,
 )
-from app.api.v1.sessions.schemas import DeclineRequestBody
+from app.api.v1.sessions.schemas import BookableSlotsResponse, DeclineRequestBody
 from app.api.v1.listeners.service import (
     acknowledge_tutorial,
     get_dashboard,
@@ -796,7 +797,7 @@ def listener_session_requests(current_user: CurrentListener, db: DbSession):
 @router.post(
     "/me/session-requests/{request_id}/accept",
     response_model=APISuccessResponse,
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="Accept a session request",
 )
 def listener_accept_request(
@@ -813,7 +814,7 @@ def listener_accept_request(
 @router.post(
     "/me/session-requests/{request_id}/decline",
     response_model=APISuccessResponse,
-    responses={401: {"model": APIErrorResponse}, 404: {"model": APIErrorResponse}},
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 409)},
     summary="Decline a session request",
 )
 def listener_decline_request(
@@ -1024,6 +1025,25 @@ def training_complete(
     from app.api.v1.listeners.training_service import complete_training_module
 
     data = complete_training_module(db, profile, module_id)
+    return success_response(data.model_dump(mode="json"))
+
+
+@router.get(
+    "/{listener_id}/slots",
+    response_model=APISuccessResponse[BookableSlotsResponse],
+    responses={code: {"model": APIErrorResponse} for code in (401, 403, 404, 422, 429)},
+    summary="List bookable UTC starts for one UTC date",
+)
+def listener_slots(
+    listener_id: UUID,
+    current_user: CurrentVentor,
+    db: DbSession,
+    duration_minutes: int,
+    day: date = Query(alias="date"),
+):
+    from app.api.v1.sessions.service import bookable_slots
+
+    data = bookable_slots(db, current_user, listener_id, day, duration_minutes)
     return success_response(data.model_dump(mode="json"))
 
 

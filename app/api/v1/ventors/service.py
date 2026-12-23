@@ -436,7 +436,7 @@ def get_home(db: Session, user: User, profile: VentorProfile) -> HomeResponse:
         .join(ListenerProfile, ListenerProfile.user_id == VentingSession.listener_id)
         .filter(
             VentingSession.ventor_id == profile.user_id,
-            VentingSession.status.in_([SessionStatus.upcoming, SessionStatus.live]),
+            VentingSession.status.in_([SessionStatus.accepted, SessionStatus.live]),
         )
         .order_by(VentingSession.scheduled_at.asc().nullslast())
         .first()

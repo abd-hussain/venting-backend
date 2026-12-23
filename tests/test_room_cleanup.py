@@ -30,7 +30,7 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
 from app.models.auth import User
-from app.models.enums import CallMode, Gender, SessionStatus, SessionTimeMode, UserRole
+from app.models.enums import CallMode, Gender, ProfileStatus, SessionStatus, SessionTimeMode, UserRole
 from app.models.profiles import ListenerProfile, VentorProfile
 from app.models.sessions import Session, SessionCallEvent, SessionListenerFeedback, SessionPayment
 from tests.test_livekit import KEY, SECRET, _signed
@@ -73,7 +73,7 @@ def db(monkeypatch):
 @pytest.fixture
 def booking(db):
     row = Session(
-        ventor_id=uuid4(), listener_id=uuid4(), status=SessionStatus.upcoming,
+        ventor_id=uuid4(), listener_id=uuid4(), status=SessionStatus.accepted,
         scheduled_at=START, time_mode=SessionTimeMode.scheduled, duration_minutes=15,
         call_mode=CallMode.voice, speech_language="en", call_channel_id="venting-test",
     )
@@ -82,7 +82,8 @@ def booking(db):
         User(id=row.ventor_id, role=UserRole.ventor, email="v@example.org", is_active=True,
              ventor_profile=VentorProfile(nickname="V", gender=Gender.prefer_not_to_say)),
         User(id=row.listener_id, role=UserRole.listener, email="l@example.org", is_active=True,
-             listener_profile=ListenerProfile(full_name="L", time_zone_id="Asia/Dubai")),
+             listener_profile=ListenerProfile(full_name="L", time_zone_id="Asia/Dubai",
+                                              profile_status=ProfileStatus.approved)),
     ])
     db.commit()
     return row

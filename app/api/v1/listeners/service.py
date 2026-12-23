@@ -7,6 +7,7 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import UploadFile
 from sqlalchemy import func
@@ -180,8 +181,8 @@ def _validate_session_minutes(values: list[int]) -> list[int]:
             continue
         if value not in ALLOWED_SESSION_MINUTES:
             raise validation_error(
-                "session_minutes must be empty or contain only 30, 45, or 60",
-                ar="session_minutes يجب أن يكون فارغًا أو يحتوي على 30 أو 45 أو 60 فقط",
+                "session_minutes must be empty or contain only 15, 30, or 45",
+                ar="session_minutes يجب أن يكون فارغًا أو يحتوي على 15 أو 30 أو 45 فقط",
             )
         seen.append(value)
     if len(seen) > 2:
@@ -631,6 +632,13 @@ def _apply_availability(
     *,
     session_minutes: list[int] | None = None,
 ) -> None:
+    try:
+        ZoneInfo(availability.time_zone_id)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise validation_error("Invalid time zone", ar="المنطقة الزمنية غير صالحة") from exc
+    if session_minutes is not None:
+        _validate_session_minutes(availability.session_minutes)
+    db.get(ListenerProfile, listener_id, with_for_update=True)
     minutes_list = _validate_session_minutes(
         list(session_minutes)
         if session_minutes is not None
@@ -1608,7 +1616,7 @@ def get_dashboard(db: Session, profile: ListenerProfile) -> DashboardResponse:
         .outerjoin(VentorProfile, VentorProfile.user_id == VentingSession.ventor_id)
         .filter(
             VentingSession.listener_id == profile.user_id,
-            VentingSession.status.in_([SessionStatus.upcoming, SessionStatus.live]),
+            VentingSession.status.in_([SessionStatus.accepted, SessionStatus.live]),
         )
         .order_by(VentingSession.scheduled_at.asc().nullslast())
         .first()
@@ -1760,6 +1768,7 @@ def put_availability_day(
     day: DayOfWeekOut,
     slots: list[TimeSlot],
 ) -> DayAvailabilityResponse:
+    db.get(ListenerProfile, profile.user_id, with_for_update=True)
     db.query(ListenerAvailabilitySlot).filter(
         ListenerAvailabilitySlot.listener_id == profile.user_id,
         ListenerAvailabilitySlot.day == DayOfWeek(day.value),

@@ -672,7 +672,7 @@ Each step `PATCH` returns the **same progress envelope** as `#22a`.
 | **comfort-areas** | `comfort_area_ids[]`, optional `custom_comfort_area_text` |
 | **boundaries** | `boundary_ids[]` (≥1), optional `custom_boundary_text` |
 | **voice-intro** | `voice_intro` (file), `voice_intro_seconds` |
-| **availability** | `session_minutes` (int[] — empty = any; max 2 of `30`/`45`/`60`), `availability` object (`#37` shape) |
+| **availability** | `session_minutes` (int[] — empty = any pilot block, max 2 of `15`/`30`/`45`), `availability` object (`#37` shape) |
 
 **Do not send:** `agreed_to_terms`, `notifications_enabled`, `document_front`, `document_back`.
 
@@ -1147,7 +1147,7 @@ Profile information (languages, comfort areas, experience, boundaries) is **alwa
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `session_minutes` | int[] | Preferred session lengths in minutes. Empty array = any duration. Allowed values: `30`, `45`, `60` (max 2 selections) |
+| `session_minutes` | int[] | Offered blocks in minutes. Empty array = all pilot blocks. New values: `15`, `30`, `45` (max 2 selections). Legacy 60-minute preferences remain readable but never bookable. |
 | `session_length_minutes` | int? | **Deprecated read fallback** when `session_minutes` is absent |
 | `break_length_minutes` | int | Break between sessions. Allowed: `0`, `5`, `10`, `15`, `30`, `60` (`0` = no break) |
 | `time_zone_id` | string | IANA time zone id, e.g. `Asia/Beirut` |
@@ -1211,14 +1211,36 @@ Mobile sends the full current availability object whenever session lengths or br
 
 ---
 
+### 41. `GET /v1/listeners/{listenerId}/slots`
+
+| | |
+|--|--|
+| **Auth** | Bearer (ventor) |
+| **Query** | Required `date` (UTC YYYY-MM-DD) and `duration_minutes` (15, 30 or 45) |
+| **Response** | 200 `{ slots: [{ scheduled_at: "2027-01-04T05:00:00Z", duration_minutes: 15 }] }`, sorted by UTC start, possibly empty |
+| **Errors** | 401 missing/invalid token, 403 wrong role, 404 unavailable listener, 422 invalid input, 429 over 60 queries per user per minute per worker |
+
+Only active, unsuspended, undeleted accounts with approved listener profiles qualify. Online presence is optional.
+Starts advance every 15 minutes from each weekly window's local start in the listener's IANA zone.
+The entire block must fit one window and match the offered lengths. Only future starts appear.
+Future requests, accepted sessions and live sessions reserve both participants. Allow the listener's configured
+break on either side. Adjacent blocks are allowed with zero break. The server rechecks every write.
+
 ### 42. `POST /v1/sessions`
 
 | | |
 |--|--|
 | **Auth** | Bearer (ventor) |
-| **Screen** | Before connecting → pay & book |
-| **Body** | `{ listener_id, duration_minutes, time_mode: "nearest" \| "scheduled", scheduled_at?, call_mode: "voice" \| "video", speech_language, voice_change_enabled, promo_code?, reward_offer_id? }` |
-| **Response** | `VentorBookedSession` + `payment: { amount_paid, currency, voice_change_fee, discount_amount }` |
+| **Screen** | Request a scheduled voice session |
+| **Body** | `{ listener_id, duration_minutes: 15 \| 30 \| 45, time_mode: "scheduled", scheduled_at, call_mode?: "voice", speech_language, voice_change_enabled?: false, promo_code?, reward_offer_id? }`. Send an ISO-8601 timestamp with Z or explicit offset and an active language ID. |
+| **Response** | 201 `VentorBookedSession` (#43) with stable session `id`, UTC `scheduled_at`, `status: "requested"`, `amount_paid: 0`, `payment: null`. The existing simulated payment is created only on acceptance. |
+| **Errors** | 401 unauthenticated, 403 wrong role or missing profile, 404 unavailable listener, 422 malformed input or past start, 409 unavailable slot or overlap, 429 over 30 attempts per user per minute per worker |
+
+Session states are `requested → accepted → live → completed`, `requested → declined` or
+`expired`, `requested` or `accepted → cancelled`, and `accepted → no_show`.
+Automatic expiry and no-show processing are deferred. Requests close at the start time.
+Concurrent submissions for overlapping slots produce one booking. After a lost response
+check #43 before retrying. A conflicting retry returns 409.
 
 ---
 
@@ -1226,9 +1248,9 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (ventor) |
 | **Screen** | Booked sessions list + home upcoming |
-| **Query** | `status` (`upcoming` \| `live` \| `completed` \| `cancelled`), `page` |
+| **Query** | `status` (any session state above, or legacy `upcoming` for requested and accepted), `page` |
 | **Response** | `{ items: [{ id, listener_id, listener_name, listener_avatar_url, duration_minutes, status, call_mode, speech_language, amount_paid, voice_change_enabled, scheduled_at, refunded_to_balance? }] }` |
 
 ---
@@ -1237,7 +1259,7 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (ventor) |
 | **Screen** | Booked session details |
 | **Response** | Full booked session + listener summary |
 
@@ -1247,10 +1269,11 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (ventor) |
 | **Screen** | Cancel booked session |
 | **Body** | optional `reason` |
-| **Response** | `{ session, refunded_to_balance }` — UI expects **full** `amount_paid` refund |
+| **Response** | `{ session, refunded_to_balance }` (simulated, zero before acceptance). Repeated cancellation returns the same result. |
+| **Errors** | 404 unknown or other ventor's session, 409 unless requested or accepted before start. Admin cancellation follows the same state rules. |
 
 ---
 
@@ -1258,9 +1281,9 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (listener) |
 | **Screen** | Listener sessions tab |
-| **Query** | `filter` = `upcoming` \| `missed` \| `history` |
+| **Query** | `filter` = `upcoming` (accepted/live) \| `missed` (no_show) \| `history` (terminal states). `status_label` contains the session state. |
 | **Response** | `{ items: [{ id, scheduled_at, duration_minutes, ventor_name, ventor_avatar_url, message, chosen_reason, tags, speech_language, is_waiting, can_join_now, is_video_call, ventor_rating, status_label?, session_cost?, is_missed, history_outcome?: "accepted" \| "declined" }] }` |
 
 ---
@@ -1269,7 +1292,7 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (listener) |
 | **Screen** | Sessions stats card |
 | **Response** | `{ accepted_count, declined_count, missed_count }` |
 
@@ -1279,8 +1302,8 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
-| **Screen** | Pending requests |
+| **Auth** | Bearer (listener) |
+| **Screen** | Future requested sessions for this listener. Use the returned request `id` for #49–50. |
 | **Response** | `{ items: [{ id, ventor_name, ventor_avatar_url, message, chosen_reason, scheduled_at, duration_minutes, tags, received_at, speech_language, is_video_call, ventor_rating }] }` |
 
 ---
@@ -1289,9 +1312,10 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
-| **Notes** | First accept wins when multiple listeners receive the same request |
-| **Response** | `{ session_id, status: "accepted" \| "already_taken" }` |
+| **Auth** | Bearer (listener) |
+| **Notes** | Assigned listener only, no body. Rechecks eligibility, availability and conflicts. |
+| **Response** | `{ session_id, status: "accepted" }` with the original booking ID. Same result while accepted. |
+| **Errors** | 404 unknown, other listener or unavailable profile, 409 for closed request, changed availability or conflict |
 
 ---
 
@@ -1299,9 +1323,10 @@ Mobile sends the full current availability object whenever session lengths or br
 
 | | |
 |--|--|
-| **Auth** | Bearer |
+| **Auth** | Bearer (listener) |
 | **Body** | optional `reason` |
 | **Response** | `{ "ok": true }` |
+| **Errors** | 404 unknown or other listener's request, 409 unless still requested before start or already declined (idempotent) |
 
 ---
 
@@ -1313,9 +1338,9 @@ Mobile sends the full current availability object whenever session lengths or br
 | **Screen** | Enter call |
 | **Body** | None |
 | **Response** | `{ call_token, channel_id, expires_at, server_url, max_duration_seconds, ice_servers? }` |
-| **Errors** | 401 unauthenticated, 403 nonparticipant, 404 unknown session, 409 outside the call window or session no longer joinable, 429 over 30 attempts per user per minute per worker, 503 LiveKit unavailable |
+| **Errors** | 401 unauthenticated, 403 nonparticipant, 404 unknown session or unavailable listener, 409 outside the call window or session no longer joinable, 429 over 30 attempts per user per minute per worker, 503 LiveKit unavailable |
 
-The call window opens at the scheduled start and closes after the booked minutes
+Only accepted or live sessions can join. The call window opens at the scheduled start and closes after the booked minutes
 plus 30 seconds. The listener list suppresses `can_join_now` outside this window.
 `max_duration_seconds` is the booked length without grace. `expires_at` is the
 absolute cutoff, including on reconnect. The server schedules LiveKit room
@@ -1331,12 +1356,17 @@ deletion before returning credentials. No client timer or end request is require
 | **Body** | optional `{ ended_by: "ventor" \| "listener", duration_seconds }` |
 | **Response** | `{ session_id, status: "completed" }` |
 
+Only participants can end a live session (403 for other users, 409 for invalid state).
+Completed retries succeed. The server derives the ending role from the caller and ignores client duration.
 Ending through this API does not cancel scheduled room deletion. Signed LiveKit
 `room_finished` events remain authoritative for talk time, capped at booked minutes.
 
 ---
 
 ## 6. Call feedback & reports
+
+Both #53 and #54 require a completed session and the corresponding participant.
+Wrong role returns 403, unknown or unowned session 404, invalid state or duplicate submission 409.
 
 ### 53. `POST /v1/sessions/{sessionId}/rating`
 
@@ -2491,6 +2521,7 @@ Password reset pages are opened from the **email link** (browser / OS), not from
 | 38 | PUT | `/v1/listeners/me/availability` |
 | 39 | PUT | `/v1/listeners/me/availability/days/{day}` |
 | 40 | GET | `/v1/listeners` |
+| 41 | GET | `/v1/listeners/{listenerId}/slots` |
 | 42 | POST | `/v1/sessions` |
 | 43 | GET | `/v1/ventors/me/sessions` |
 | 44 | GET | `/v1/ventors/me/sessions/{sessionId}` |
